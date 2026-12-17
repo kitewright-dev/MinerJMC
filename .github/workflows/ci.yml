@@ -10,7 +10,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: sudo apt-get update && sudo apt-get install -y pocl-opencl-icd
-      - run: make test
+      - run: make && make test-bin
+      - run: ./minerjmc --selftest && ./minerjmc --list-devices --cl-any-device
+      - name: end-to-end tests
+        run: |
+          set +e
+          python3 tests/e2e.py 2>&1 | tee e2e.log
+          rc=${PIPESTATUS[0]}
+          grep -E "^(FAIL|Traceback)|Error" e2e.log | head -15 | while IFS= read -r l; do echo "::error::${l:0:900}"; done
+          exit $rc
       - run: ./minerjmc --benchmark 3
       - uses: actions/upload-artifact@v4
         with: { name: minerjmc-linux-x86_64, path: minerjmc }
