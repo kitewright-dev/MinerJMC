@@ -1,0 +1,5 @@
+minerjmc
+minerjmc-test
+minerjmc.exe
+*.o
+build/

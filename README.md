@@ -1,0 +1,89 @@
+# MinerJMC
+
+A small, dependency-free **SHA-256d (Bitcoin) Stratum V1 miner** for **CPU, GPU, or both at once**.
+One C codebase, one binary, no SDKs needed at build time.
+
+[فارسی](README.fa.md)
+
+## What it does
+
+| | |
+|---|---|
+| **CPU engines** | portable scalar, **AVX2** (8 hashes per pass), **x86 SHA-NI** (2-way interleaved), **ARMv8 SHA2**. The best engine is picked at runtime from CPUID / `AT_HWCAP`, so one binary runs everywhere. |
+| **GPU** | **OpenCL** (NVIDIA, AMD, Intel, Adreno/Mali). The OpenCL runtime is loaded dynamically, so there is nothing to install to *build* and no crash on machines without a GPU. |
+| **Hybrid** | CPU threads and every detected GPU work together on the same job. |
+| **Stratum V1** | automatic reconnect with backoff, `set_difficulty`, `set_extranonce`, `client.reconnect`, per-thread extranonce2 so workers never overlap, every share is re-verified locally before it is sent. |
+| **Platforms** | Linux x86-64 / ARM64, Windows x86-64, Android/Termux ARM64 (same `make`; not yet tested on a phone). |
+
+Not supported (yet): TLS pools (`stratum+ssl`), CUDA (use OpenCL on NVIDIA), version rolling, SV2.
+
+## Quick start
+
+```bash
+make                       # Linux / Termux;  `make windows` cross-builds minerjmc.exe with mingw-w64
+./minerjmc --selftest      # known-answer tests (genesis block, sha256d vectors, every engine)
+./minerjmc --list-devices  # which CPU engines / OpenCL GPUs were found
+./minerjmc --benchmark 5   # measure every engine on your machine
+
+# solo mining to your own address (CPU + all GPUs, auto-detected)
+./minerjmc -o stratum+tcp://solo.ckpool.org:3333 -u bc1q...yourAddress
+
+./minerjmc ... --cpu                 # CPU only
+./minerjmc ... --gpu                 # GPU only
+./minerjmc ... --cpu --gpu -t 6      # hybrid with 6 CPU threads
+./minerjmc ... --gpu-devices 0,2 --gpu-batch 24
+./minerjmc ... --algo avx2           # force a CPU engine
+```
+
+Pre-built binaries for Linux (x86-64, ARM64) and Windows are attached to each GitHub release / CI run.
+
+## Developer fee (please read)
+
+MinerJMC is free to use. In return it **mines for the developer 2% of the time**:
+
+* every **2 hours** it switches to the developer's Stratum session for **144 seconds**, then switches back to your pool;
+* the fee session mines to this Bitcoin address on `solo.ckpool.org:3333`:
+  `bc1q7u4zf6f6f8m8mtaje00gzdgkzapq7grr60vt6s`
+* it is **announced in the startup banner** and **logged when each window starts and ends**; fee shares are counted separately from yours;
+* your wallet/login is never sent to the fee session, and the fee never touches your pool connection's credentials;
+* the whole mechanism is ~15 lines in [`src/main.c`](src/main.c) (`controller_thread`) with its constants in [`src/fee.h`](src/fee.h). The code is MIT licensed - if you do not accept the fee, you can build a modified binary, or use a different miner.
+
+## Performance - honest numbers
+
+Measured with `--benchmark` on a shared cloud Xeon (2.1 GHz, **one** thread):
+
+| Engine | Hashrate |
+|---|---:|
+| scalar | 2.4 MH/s |
+| AVX2 | 12.4 MH/s |
+| SHA-NI (2-way) | 13.4 MH/s |
+
+* The ARMv8 SHA2 engine passes all known-answer tests under `qemu-aarch64`; it has not been benchmarked on real ARM hardware.
+* The OpenCL kernel passes the known-answer test and mines valid shares on a CPU OpenCL runtime (pocl). **It has not yet been benchmarked on a physical GPU** - the kernel is a straightforward, untuned SHA-256d. Benchmarks from real GPUs are welcome as issues.
+* Windows binaries are cross-compiled with mingw-w64 and tested by CI on a real Windows runner (`--selftest`).
+
+## Be realistic about Bitcoin mining
+
+Bitcoin's network is dominated by ASICs that are millions of times faster than any CPU or GPU. Mining with a CPU/GPU - this program included - will almost certainly **never find a block** (solo mining is a lottery ticket) and cannot cover electricity costs. Use it to learn, to test pools, to benchmark hardware, or for fun. SHA-256d is also the algorithm of several smaller chains where CPU/GPU mining is less hopeless; the engines here are reusable for that.
+
+## How it is tested
+
+`make test` runs:
+
+* **Known-answer tests** - `sha256d` vectors, Bitcoin's genesis block header (the nonce is found by every engine, including odd range sizes that exercise the vector-width tails).
+* **End-to-end tests** against a mock Stratum pool written in Python whose share validator is an *independent* implementation of the merkle-root / header / target rules: scalar, AVX2 and SHA-NI engines, OpenCL, hybrid mode, job switching, reconnect after the pool restarts, and the developer-fee window (switch to the fee pool, correct address, return to your pool).
+
+## Layout
+
+```
+src/sha256.c   scalar / AVX2 / SHA-NI / ARMv8 engines, midstate, target maths
+src/gpu_cl.c   runtime-loaded OpenCL host code + SHA-256d kernel
+src/stratum.c  Stratum V1 client, job building (coinbase, merkle branch, header)
+src/main.c     CLI, CPU/GPU workers, fee scheduler, benchmark, selftest
+src/fee.h      developer fee constants
+tests/e2e.py   mock pool + end-to-end tests
+```
+
+## License
+
+MIT - see [LICENSE](LICENSE).

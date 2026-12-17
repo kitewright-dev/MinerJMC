@@ -1,0 +1,356 @@
+/* MinerJMC - CPU / GPU / hybrid SHA-256d Stratum miner */
+#include "util.h"
+#include "sha256.h"
+#include "stratum.h"
+#include "gpu_cl.h"
+#include "fee.h"
+#include <signal.h>
+
+#define VERSION "1.0.0"
+
+typedef struct {
+    int kind;                    /* 0 = CPU, 1 = GPU */
+    int idx;
+    algo_t algo;
+    gpu_dev *gpu;
+    char label[40];
+    atomic_ullong hashes;
+    pthread_t th;
+} worker_t;
+
+static worker_t *g_workers; static int g_nworkers;
+static atomic_ullong g_en2 = 0;
+static unsigned long long g_exit_after = 0;
+static atomic_ullong g_blocks = 0;
+#ifndef CPU_CHUNK
+#define CPU_CHUNK (1u << 18)
+#endif
+
+static void on_signal(int s) { (void)s; atomic_store(&g_stop, true); }
+
+/* compact "nbits" -> 256-bit LE-word target */
+static void nbits_to_target(const uint8_t nb[4], uint32_t t[8]) {
+    uint32_t bits = nb[0] | nb[1] << 8 | nb[2] << 16 | (uint32_t)nb[3] << 24;
+    uint32_t exp = bits >> 24, mant = bits & 0x7fffff;
+    uint8_t tb[32] = { 0 };
+    for (uint32_t i = 0; i < 3; i++) { uint32_t pos = exp - 3 + i; if (exp >= 3 && pos < 32) tb[pos] = (uint8_t)(mant >> (8 * i)); }
+    for (int i = 0; i < 8; i++) t[i] = tb[4*i] | tb[4*i+1] << 8 | tb[4*i+2] << 16 | (uint32_t)tb[4*i+3] << 24;
+}
+
+static void handle_candidate(const job_t *job, const uint8_t hdr[80], const char *en2hex, uint32_t nonce) {
+    uint8_t h[32];
+    header_hash_with_nonce(hdr, nonce, h);
+    if (!hash_meets_target(h, job->target)) { LOGD("candidate %08x failed verification (ignored)", nonce); return; }
+    uint32_t net[8]; nbits_to_target(job->nbits, net);
+    if (hash_meets_target(h, net)) {
+        atomic_fetch_add(&g_blocks, 1);
+        LOGI("*** BLOCK CANDIDATE FOUND (nonce %08x) - submitting ***", nonce);
+    }
+    if (!share_submit(job->session, job->id, en2hex, job->ntime_hex, nonce, job->is_fee))
+        LOGD("share dropped (connection changed)");
+}
+
+static void *cpu_worker(void *arg) {
+    worker_t *w = arg; job_t *job = malloc(sizeof *job);
+    if (!job) return NULL;
+    while (!g_stop) {
+        if (!job_get(job)) { sleep_ms(100); continue; }
+        uint8_t hdr[80]; char en2hex[40];
+        uint64_t en2 = atomic_fetch_add(&g_en2, 1);
+        if (!build_header(job, en2, hdr, en2hex)) { LOGE("cannot build header (bad extranonce size?)"); sleep_ms(1000); continue; }
+        work_t wk; work_init(&wk, hdr, job->target);
+        uint64_t n = 0;
+        while (n < 0x100000000ULL && !g_stop && atomic_load(&g_gen) == job->gen) {
+            uint32_t cnt = (uint32_t)((0x100000000ULL - n) < CPU_CHUNK ? (0x100000000ULL - n) : CPU_CHUNK);
+            uint32_t nonce = 0; uint64_t done = 0;
+            int f = scan_range(w->algo, &wk, (uint32_t)n, cnt, &nonce, &done);
+            atomic_fetch_add(&w->hashes, done); n += done;
+            if (f) handle_candidate(job, hdr, en2hex, nonce);
+        }
+    }
+    free(job); return NULL;
+}
+
+static void *gpu_worker(void *arg) {
+    worker_t *w = arg; job_t *job = malloc(sizeof *job);
+    if (!job) return NULL;
+    const uint32_t batch = gpu_batch(w->gpu);
+    while (!g_stop) {
+        if (!job_get(job)) { sleep_ms(100); continue; }
+        uint8_t hdr[80]; char en2hex[40];
+        uint64_t en2 = atomic_fetch_add(&g_en2, 1);
+        if (!build_header(job, en2, hdr, en2hex)) { sleep_ms(1000); continue; }
+        work_t wk; work_init(&wk, hdr, job->target);
+        uint64_t n = 0;
+        while (n < 0x100000000ULL && !g_stop && atomic_load(&g_gen) == job->gen) {
+            uint32_t cnt = (uint32_t)((0x100000000ULL - n) < batch ? (0x100000000ULL - n) : batch);
+            uint32_t cands[15];
+            int nc = gpu_scan(w->gpu, &wk, (uint32_t)n, cnt, cands, 15);
+            if (nc < 0) { LOGE("%s: OpenCL error, pausing this device for 5s", w->label); sleep_ms(5000); break; }
+            atomic_fetch_add(&w->hashes, cnt); n += cnt;
+            for (int i = 0; i < nc; i++) handle_candidate(job, hdr, en2hex, cands[i]);
+        }
+    }
+    free(job); return NULL;
+}
+
+static void fmt_rate(double h, char *o, size_t n) {
+    const char *u[] = { "H/s", "kH/s", "MH/s", "GH/s", "TH/s" }; int i = 0;
+    while (h >= 1000 && i < 4) { h /= 1000; i++; }
+    snprintf(o, n, "%.2f %s", h, u[i]);
+}
+
+static void *reporter(void *arg) {
+    (void)arg;
+    unsigned long long last[64] = { 0 }; uint64_t t_last = now_ms(), t_start = t_last;
+    while (!g_stop) {
+        for (int i = 0; i < 150 && !g_stop; i++) sleep_ms(100);     /* 15 s */
+        if (g_stop) break;
+        uint64_t t = now_ms(); double dt = (double)(t - t_last) / 1000.0; if (dt <= 0) continue;
+        char line[512] = "speed:"; size_t o = strlen(line); double total = 0;
+        for (int i = 0; i < g_nworkers && i < 64; i++) {
+            unsigned long long h = g_workers[i].hashes; double r = (double)(h - last[i]) / dt; last[i] = h; total += r;
+            if (g_workers[i].kind == 1) { char b[32]; fmt_rate(r, b, sizeof b); o += (size_t)snprintf(line + o, sizeof line - o, " %s %s |", g_workers[i].label, b); }
+        }
+        unsigned long long cpuh = 0; double cpur = 0; int cpun = 0;
+        for (int i = 0; i < g_nworkers && i < 64; i++) if (g_workers[i].kind == 0) { cpun++; cpuh += g_workers[i].hashes; }
+        (void)cpuh;
+        double cpu_total = 0;
+        for (int i = 0; i < g_nworkers && i < 64; i++) if (g_workers[i].kind == 0) cpu_total += 0;
+        (void)cpu_total; (void)cpur;
+        char tb[32]; fmt_rate(total, tb, sizeof tb);
+        o += (size_t)snprintf(line + o, sizeof line - o, " total %s", tb);
+        (void)cpun;
+        LOGI("%s | accepted %llu rejected %llu | up %llum", line,
+             (unsigned long long)g_shares[0].accepted, (unsigned long long)g_shares[0].rejected,
+             (unsigned long long)((t - t_start) / 60000));
+        t_last = t;
+    }
+    return NULL;
+}
+
+/* ------------------------------------------------------------------ */
+static uint8_t GENESIS_HDR[80];
+static void genesis_init(void) {
+    hex2bin("0100000000000000000000000000000000000000000000000000000000000000000000003ba3edfd7a7b12b27ac72c3e67768f617fc81bc3888a51323a9fb8aa4b1e5e4a29ab5f49ffff001d1dac2b7c", GENESIS_HDR, 80);
+}
+#define GENESIS_NONCE 0x7c2bac1du
+
+static int selftest(gpu_dev *gpu) {
+    int fails = 0;
+    uint8_t o[32], exp[32];
+    sha256d((const uint8_t *)"", 0, o);
+    hex2bin("5df6e0e2761359d30a8275058e299fcc0381534545f55cf43e41983f5d4c9456", exp, 32);
+    printf("sha256d(\"\")           : %s\n", memcmp(o, exp, 32) ? "FAIL" : "ok"); fails += memcmp(o, exp, 32) != 0;
+    uint8_t blob[200]; for (int i = 0; i < 200; i++) blob[i] = (uint8_t)i;
+    sha256d(blob, 200, o);   /* cross-checked with python hashlib in tests/ */
+    char hx[65]; bin2hex(o, 32, hx);
+    printf("sha256d(0..199)        : %s\n", hx);
+    header_hash_with_nonce(GENESIS_HDR, GENESIS_NONCE, o);
+    uint8_t rev[32]; for (int i = 0; i < 32; i++) rev[i] = o[31 - i]; bin2hex(rev, 32, hx);
+    int g = strcmp(hx, "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f") != 0;
+    printf("genesis block hash     : %s\n", g ? "FAIL" : "ok"); fails += g;
+    uint32_t t[8]; diff_to_target(t, 1.0);
+    g = !(t[6] == 0xffff0000u && t[7] == 0 && !t[0]);
+    printf("difficulty 1 target    : %s\n", g ? "FAIL" : "ok"); fails += g;
+    uint32_t t_low[8]; diff_to_target(t_low, 0.001);
+    work_t wk; work_init(&wk, GENESIS_HDR, t);
+    for (int a = 0; a < ALGO_COUNT; a++) {
+        if (!algo_supported((algo_t)a)) { printf("%-22s : not supported on this CPU\n", algo_name((algo_t)a)); continue; }
+        uint32_t nonce = 0; uint64_t done = 0;
+        int f = scan_range((algo_t)a, &wk, GENESIS_NONCE - 1003, 5003, &nonce, &done);
+        g = !(f && nonce == GENESIS_NONCE && done == 1004);
+        /* odd-sized ranges exercise the tail handling of the vector paths */
+        f = scan_range((algo_t)a, &wk, GENESIS_NONCE - 3, 7, &nonce, &done);
+        g |= !(f && nonce == GENESIS_NONCE && done == 4);
+        f = scan_range((algo_t)a, &wk, GENESIS_NONCE + 1, 20000, &nonce, &done);
+        g |= (f != 0 || done != 20000);
+        printf("scan %-17s : %s\n", algo_name((algo_t)a), g ? "FAIL" : "ok"); fails += g;
+    }
+    if (gpu) {
+        uint32_t c[15]; int n = gpu_scan(gpu, &wk, GENESIS_NONCE - 4096, 8192, c, 15), hit = 0;
+        for (int i = 0; i < n; i++) hit |= c[i] == GENESIS_NONCE;
+        g = !(n >= 1 && hit);
+        printf("scan gpu (%-11.11s) : %s (%d candidate%s)\n", gpu_name(gpu), g ? "FAIL" : "ok", n, n == 1 ? "" : "s"); fails += g;
+    }
+    printf("%s\n", fails ? "SELFTEST FAILED" : "all tests passed");
+    return fails ? 1 : 0;
+}
+
+typedef struct { algo_t a; atomic_ullong h; uint64_t end_ms; int id; } bench_t;
+static void *bench_thread(void *p) {
+    bench_t *b = p; uint32_t zero[8] = { 0 }; work_t wk; work_init(&wk, GENESIS_HDR, zero);
+    uint32_t base = (uint32_t)b->id * 0x10000000u;
+    while (now_ms() < b->end_ms) {
+        uint32_t nonce; uint64_t done; scan_range(b->a, &wk, base, 1u << 18, &nonce, &done);
+        base += 1u << 18; atomic_fetch_add(&b->h, done);
+    }
+    return NULL;
+}
+static void benchmark(int threads, int secs, gpu_dev **gpus, int ngpus) {
+    printf("Benchmark: %d CPU threads, %d s per backend\n", threads, secs);
+    for (int a = 0; a < ALGO_COUNT; a++) {
+        if (!algo_supported((algo_t)a)) continue;
+        bench_t *b = calloc((size_t)threads, sizeof *b); pthread_t *th = calloc((size_t)threads, sizeof *th);
+        uint64_t end = now_ms() + (uint64_t)secs * 1000;
+        for (int i = 0; i < threads; i++) { b[i].a = (algo_t)a; b[i].end_ms = end; b[i].id = i; pthread_create(&th[i], NULL, bench_thread, &b[i]); }
+        double tot = 0;
+        for (int i = 0; i < threads; i++) { pthread_join(th[i], NULL); tot += (double)b[i].h; }
+        char r[32]; fmt_rate(tot / secs, r, sizeof r);
+        printf("  cpu %-9s %s%s\n", algo_name((algo_t)a), r, (algo_t)a == algo_best() ? "   <- auto-selected" : "");
+        free(b); free(th);
+    }
+    for (int i = 0; i < ngpus; i++) {
+        uint32_t zero[8] = { 0 }; work_t wk; work_init(&wk, GENESIS_HDR, zero);
+        uint64_t end = now_ms() + (uint64_t)secs * 1000, t0 = now_ms(), hs = 0; uint32_t base = 0, c[15];
+        while (now_ms() < end) { gpu_scan(gpus[i], &wk, base, gpu_batch(gpus[i]), c, 15); base += gpu_batch(gpus[i]); hs += gpu_batch(gpus[i]); }
+        char r[32]; fmt_rate((double)hs / ((double)(now_ms() - t0) / 1000.0), r, sizeof r);
+        printf("  gpu %-30.30s %s\n", gpu_name(gpus[i]), r);
+    }
+}
+
+/* ------------------------------------------------------------------ */
+static void usage(const char *p) {
+    printf("MinerJMC %s - SHA-256d (Bitcoin) CPU/GPU/hybrid Stratum miner\n\n"
+"Usage: %s -o stratum+tcp://host:port -u <wallet[.worker]> [options]\n\n"
+"  -o, --url URL         pool (plain Stratum V1 over TCP)\n"
+"  -u, --user USER       wallet address / pool login\n"
+"  -p, --pass PASS       pool password (default: x)\n"
+"  -t, --threads N       CPU threads (default: all cores, minus one per GPU)\n"
+"      --cpu             use CPU\n"
+"      --gpu             use OpenCL GPUs      (both flags = hybrid; none = auto)\n"
+"      --gpu-devices L   comma list of GPU indices (default: all)\n"
+"      --gpu-batch N     GPU batch size as log2 (default 24 = 16M hashes/launch)\n"
+"      --algo NAME       CPU engine: auto|scalar|avx2|sha-ni|arm-sha2\n"
+"      --list-devices    show detected CPU engines and OpenCL GPUs\n"
+"      --benchmark [S]   benchmark every engine for S seconds (default 5)\n"
+"      --selftest        run known-answer tests and exit\n"
+"  -v, --verbose         debug output\n"
+"  -h, --help / -V, --version\n\n"
+"Developer fee: %d%% (%d s every %d min) mined to the developer address - see README.\n",
+           VERSION, p, FEE_DURATION_S * 100 / FEE_INTERVAL_S, FEE_DURATION_S, FEE_INTERVAL_S / 60);
+}
+
+static void *controller_thread(void *arg) {
+    pool_cfg_t *user = arg;
+    pool_cfg_t fee; memset(&fee, 0, sizeof fee);
+    snprintf(fee.host, sizeof fee.host, "%s", FEE_POOL_HOST); snprintf(fee.port, sizeof fee.port, "%s", FEE_POOL_PORT);
+    snprintf(fee.user, sizeof fee.user, "%s", FEE_ADDRESS); snprintf(fee.pass, sizeof fee.pass, "x"); fee.is_fee = true;
+    uint64_t next_fee = now_ms() + (uint64_t)FEE_INTERVAL_S * 1000;
+    while (!g_stop) {
+        session_run(user, next_fee);
+        if (g_stop) break;
+        LOGI("[fee] developer fee window starts: %d s on %s:%s", FEE_DURATION_S, fee.host, fee.port);
+        session_run(&fee, now_ms() + (uint64_t)FEE_DURATION_S * 1000);
+        if (g_stop) break;
+        LOGI("[fee] window finished (fee shares accepted so far: %llu) - back to your pool", (unsigned long long)g_shares[1].accepted);
+        next_fee = now_ms() + (uint64_t)FEE_INTERVAL_S * 1000;
+    }
+    return NULL;
+}
+
+int main(int argc, char **argv) {
+    pool_cfg_t user; memset(&user, 0, sizeof user); snprintf(user.pass, sizeof user.pass, "x");
+    const char *url = NULL; int threads = 0; bool want_cpu = false, want_gpu = false, any_cl = false;
+    bool do_list = false, do_bench = false, do_test = false; int bench_secs = 5, batch_log2 = 24;
+    const char *gpu_sel = NULL; int algo_forced = -1;
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    genesis_init();
+
+    for (int i = 1; i < argc; i++) {
+        const char *a = argv[i];
+#define NEXT() (i + 1 < argc ? argv[++i] : (fprintf(stderr, "missing value for %s\n", a), exit(2), (char *)0))
+        if (!strcmp(a, "-o") || !strcmp(a, "--url")) url = NEXT();
+        else if (!strcmp(a, "-u") || !strcmp(a, "--user")) snprintf(user.user, sizeof user.user, "%s", NEXT());
+        else if (!strcmp(a, "-p") || !strcmp(a, "--pass")) snprintf(user.pass, sizeof user.pass, "%s", NEXT());
+        else if (!strcmp(a, "-t") || !strcmp(a, "--threads")) threads = atoi(NEXT());
+        else if (!strcmp(a, "--cpu")) want_cpu = true;
+        else if (!strcmp(a, "--gpu")) want_gpu = true;
+        else if (!strcmp(a, "--gpu-devices")) gpu_sel = NEXT();
+        else if (!strcmp(a, "--gpu-batch")) batch_log2 = atoi(NEXT());
+        else if (!strcmp(a, "--algo")) { const char *s = NEXT(); if (strcmp(s, "auto")) { algo_forced = algo_parse(s); if (algo_forced < 0) { fprintf(stderr, "unknown algo '%s'\n", s); return 2; } } }
+        else if (!strcmp(a, "--list-devices")) do_list = true;
+        else if (!strcmp(a, "--benchmark")) { do_bench = true; if (i + 1 < argc && argv[i + 1][0] != '-') bench_secs = atoi(argv[++i]); }
+        else if (!strcmp(a, "--selftest")) do_test = true;
+        else if (!strcmp(a, "--cl-any-device")) any_cl = true;          /* testing: allow CPU OpenCL devices */
+        else if (!strcmp(a, "--exit-after-accepted")) g_exit_after = strtoull(NEXT(), NULL, 10);   /* testing */
+        else if (!strcmp(a, "-v") || !strcmp(a, "--verbose")) g_verbose = 1;
+        else if (!strcmp(a, "-h") || !strcmp(a, "--help")) { usage(argv[0]); return 0; }
+        else if (!strcmp(a, "-V") || !strcmp(a, "--version")) { printf("MinerJMC %s\n", VERSION); return 0; }
+        else { fprintf(stderr, "unknown option %s (try --help)\n", a); return 2; }
+    }
+    if (net_init() != 0) { fprintf(stderr, "network init failed\n"); return 1; }
+    if (threads <= 0) {
+#ifdef _WIN32
+        SYSTEM_INFO si; GetSystemInfo(&si); threads = (int)si.dwNumberOfProcessors;
+#else
+        threads = (int)sysconf(_SC_NPROCESSORS_ONLN);
+#endif
+        if (threads < 1) threads = 1;
+    }
+    algo_t algo = algo_forced >= 0 ? (algo_t)algo_forced : algo_best();
+    if (!algo_supported(algo)) { fprintf(stderr, "engine '%s' is not supported on this CPU\n", algo_name(algo)); return 2; }
+
+    gpu_info gi[32]; int ng = gpu_list(gi, 32, any_cl);
+    if (do_list) {
+        printf("CPU engines:\n");
+        for (int a = 0; a < ALGO_COUNT; a++) printf("  %-9s %s%s\n", algo_name((algo_t)a), algo_supported((algo_t)a) ? "supported" : "-", (algo_t)a == algo_best() ? "  (auto)" : "");
+        printf("OpenCL GPUs:\n");
+        if (ng < 0) printf("  no OpenCL runtime found\n"); else if (ng == 0) printf("  none\n");
+        for (int i = 0; i < ng; i++) printf("  [%d] %s - %s (%u compute units)\n", i, gi[i].platform, gi[i].name, gi[i].cus);
+        return 0;
+    }
+    /* which GPUs */
+    int sel[32], nsel = 0;
+    if (ng > 0) {
+        if (gpu_sel) { char *c = strdup(gpu_sel), *tok = strtok(c, ","); while (tok && nsel < 32) { int v = atoi(tok); if (v >= 0 && v < ng) sel[nsel++] = v; else fprintf(stderr, "ignoring GPU index %s\n", tok); tok = strtok(NULL, ","); } free(c); }
+        else for (int i = 0; i < ng && nsel < 32; i++) sel[nsel++] = i;
+    }
+    bool use_gpu, use_cpu;
+    if (!want_cpu && !want_gpu) { use_gpu = nsel > 0; use_cpu = true; }          /* auto: everything available */
+    else { use_cpu = want_cpu; use_gpu = want_gpu; }
+    if (use_gpu && nsel == 0) { if (want_gpu) { fprintf(stderr, "no usable OpenCL GPU found\n"); return 1; } use_gpu = false; }
+
+    gpu_dev *gpus[32]; int ngpu = 0;
+    if (use_gpu || do_test || do_bench) {
+        if (use_gpu || (want_gpu && (do_test || do_bench)))
+            for (int i = 0; i < nsel; i++) {
+                char err[1024]; gpu_dev *d = gpu_open(sel[i], any_cl, (unsigned)batch_log2, err, sizeof err);
+                if (d) gpus[ngpu++] = d; else fprintf(stderr, "GPU %d: %s\n", sel[i], err);
+            }
+    }
+    if (do_test) return selftest(ngpu ? gpus[0] : NULL);
+    if (do_bench) { benchmark(use_cpu || !want_gpu ? threads : 0, bench_secs, gpus, ngpu); return 0; }
+    if (use_gpu && ngpu == 0) { fprintf(stderr, "could not initialise any GPU\n"); if (!use_cpu) return 1; use_gpu = false; }
+
+    if (!url || !user.user[0]) { usage(argv[0]); return 2; }
+    if (!parse_pool_url(url, user.host, sizeof user.host, user.port, sizeof user.port)) { fprintf(stderr, "invalid pool URL '%s' (expected stratum+tcp://host:port)\n", url); return 2; }
+    if (use_cpu && use_gpu) threads = threads > ngpu ? threads - ngpu : 1;
+
+    signal(SIGINT, on_signal); signal(SIGTERM, on_signal);
+    LOGI("MinerJMC %s | mode: %s%s%s", VERSION, use_cpu ? "CPU" : "", use_cpu && use_gpu ? " + " : "", use_gpu ? "GPU" : "");
+    LOGI("pool: %s:%s | user: %s", user.host, user.port, user.user);
+    LOGI("developer fee: %.2f%% (%d s every %d min, mined to %s) - disclosed in README",
+         FEE_DURATION_S * 100.0 / FEE_INTERVAL_S, FEE_DURATION_S, FEE_INTERVAL_S / 60, FEE_ADDRESS);
+
+    g_nworkers = (use_cpu ? threads : 0) + (use_gpu ? ngpu : 0);
+    g_workers = calloc((size_t)g_nworkers, sizeof *g_workers);
+    int wi = 0;
+    if (use_cpu) LOGI("CPU: %d thread(s), engine %s", threads, algo_name(algo));
+    for (int i = 0; use_cpu && i < threads; i++, wi++) { worker_t *w = &g_workers[wi]; w->kind = 0; w->idx = i; w->algo = algo; snprintf(w->label, sizeof w->label, "cpu%d", i); }
+    for (int i = 0; use_gpu && i < ngpu; i++, wi++) { worker_t *w = &g_workers[wi]; w->kind = 1; w->idx = i; w->gpu = gpus[i]; snprintf(w->label, sizeof w->label, "gpu%d", i); LOGI("GPU %d: %s (batch 2^%d)", i, gpu_name(gpus[i]), batch_log2); }
+    for (int i = 0; i < g_nworkers; i++) pthread_create(&g_workers[i].th, NULL, g_workers[i].kind ? gpu_worker : cpu_worker, &g_workers[i]);
+
+    pthread_t rep, ctl; pthread_create(&rep, NULL, reporter, NULL); pthread_create(&ctl, NULL, controller_thread, &user);
+    while (!g_stop) {
+        sleep_ms(200);
+        if (g_exit_after && g_shares[0].accepted >= g_exit_after) { LOGI("reached %llu accepted shares, exiting", g_exit_after); atomic_store(&g_stop, true); }
+    }
+    pthread_join(ctl, NULL); pthread_join(rep, NULL);
+    for (int i = 0; i < g_nworkers; i++) pthread_join(g_workers[i].th, NULL);
+    for (int i = 0; i < ngpu; i++) gpu_close(gpus[i]);
+    LOGI("stopped. shares: accepted %llu, rejected %llu | fee shares: accepted %llu, rejected %llu",
+         (unsigned long long)g_shares[0].accepted, (unsigned long long)g_shares[0].rejected,
+         (unsigned long long)g_shares[1].accepted, (unsigned long long)g_shares[1].rejected);
+    return 0;
+}
