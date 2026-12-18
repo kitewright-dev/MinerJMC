@@ -6,7 +6,7 @@
 #include "fee.h"
 #include <signal.h>
 
-#define VERSION "1.1.2"
+#define VERSION "1.1.3"
 
 typedef struct {
     int kind;                    /* 0 = CPU, 1 = GPU */
@@ -44,7 +44,9 @@ static void handle_candidate(const job_t *job, const uint8_t hdr[80], const char
     uint32_t net[8]; nbits_to_target(job->nbits, net);
     if (hash_meets_target(h, net)) {
         atomic_fetch_add(&g_blocks, 1);
-        LOGI("*** BLOCK CANDIDATE FOUND (nonce %08x) - submitting ***", nonce);
+        log_color(C_GREEN, "=====================================================");
+        log_color(C_GREEN, "*** BLOCK FOUND! (nonce %08x) - submitting to the pool ***", nonce);
+        log_color(C_GREEN, "=====================================================");
     }
     if (!share_submit(job->session, job->id, en2hex, job->ntime_hex, nonce, job->is_fee))
         LOGD("share dropped (connection changed)");
@@ -258,6 +260,7 @@ static void usage(const char *p) {
 "      --autotune        measure CPU / GPU / hybrid for a few seconds and pick the fastest\n"
 "      --benchmark [S]   benchmark every engine for S seconds (default 5)\n"
 "      --selftest        run known-answer tests and exit\n"
+"  --no-color            plain output (no ANSI colours)\n"
 "  -v, --verbose         debug output\n"
 "  -h, --help / -V, --version\n\n"
 "Developer fee: %d%% (%d s every %d min) mined to the developer address - see README.\n",
@@ -289,6 +292,7 @@ int main(int argc, char **argv) {
     double suggest = 0, est_rate = 0; int bench_secs = 5, batch_log2 = 24;
     const char *gpu_sel = NULL; int algo_forced = -1;
     setvbuf(stdout, NULL, _IOLBF, 0);
+    { bool allow = true; for (int i = 1; i < argc; i++) if (!strcmp(argv[i], "--no-color")) allow = false; log_init_color(allow); }
     genesis_init();
 
     for (int i = 1; i < argc; i++) {
@@ -307,6 +311,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--benchmark")) { do_bench = true; if (i + 1 < argc && argv[i + 1][0] != '-') bench_secs = atoi(argv[++i]); }
         else if (!strcmp(a, "--selftest")) do_test = true;
         else if (!strcmp(a, "--autotune")) autotune = true;
+        else if (!strcmp(a, "--no-color")) { /* handled before parsing */ }
         else if (!strcmp(a, "--suggest-diff")) { suggest = atof(NEXT()); suggest_set = true; }
         else if (!strcmp(a, "--cl-any-device")) any_cl = true;          /* testing: allow CPU OpenCL devices */
         else if (!strcmp(a, "--exit-after-accepted")) g_exit_after = strtoull(NEXT(), NULL, 10);   /* testing */

@@ -22,6 +22,36 @@ void sleep_ms(unsigned ms) {
 #endif
 }
 
+static bool g_color = false;
+
+void log_init_color(bool allow) {
+    g_color = false;
+    if (!allow || getenv("NO_COLOR")) return;
+#ifdef _WIN32
+    HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE); DWORD mode = 0;
+    if (h == INVALID_HANDLE_VALUE || !GetConsoleMode(h, &mode)) return;      /* redirected to a file/pipe */
+    if (!(mode & 0x0004) && !SetConsoleMode(h, mode | 0x0004)) return;       /* ENABLE_VIRTUAL_TERMINAL_PROCESSING */
+    g_color = true;
+#else
+    g_color = isatty(1) != 0;
+#endif
+}
+
+void log_color(const char *ansi, const char *fmt, ...) {
+    char ts[32]; time_t t = time(NULL); struct tm tmv;
+#ifdef _WIN32
+    localtime_s(&tmv, &t);
+#else
+    localtime_r(&t, &tmv);
+#endif
+    strftime(ts, sizeof ts, "%H:%M:%S", &tmv);
+    pthread_mutex_lock(&g_log_mu);
+    fprintf(stdout, "[%s] %s", ts, g_color ? ansi : "");
+    va_list ap; va_start(ap, fmt); vfprintf(stdout, fmt, ap); va_end(ap);
+    fputs(g_color ? "\x1b[0m\n" : "\n", stdout); fflush(stdout);
+    pthread_mutex_unlock(&g_log_mu);
+}
+
 void log_msg(int level, const char *fmt, ...) {
     if (level == 3 && !g_verbose) return;
     static const char *tag[] = { "", "WARN ", "ERROR ", "debug " };

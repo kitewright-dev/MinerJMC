@@ -18,6 +18,7 @@ typedef struct {
     uint8_t en1[16]; int en1len; int en2size;
     bool subscribed, authorized;
     double diff;
+    uint8_t last_prev[32]; bool have_prev;
     job_t cur; bool have_cur;
     atomic_uint next_id;
 } conn_t;
@@ -114,6 +115,8 @@ bool share_submit(uint32_t session, const char *job_id, const char *en2hex,
         snprintf(line, sizeof line,
                  "{\"id\":%u,\"method\":\"mining.submit\",\"params\":[\"%s\",\"%s\",\"%s\",\"%s\",\"%08x\"]}",
                  100 + atomic_fetch_add(&c->next_id, 1), u, j, en2hex, ntime_hex, nonce);
+        /* log first: the pool's answer can be processed before this thread returns */
+        log_color(C_YELLOW, "%ssubmit share (job %s, nonce %08x)", is_fee ? "fee " : "", job_id, nonce);
         ok = send_line(c, line);
         if (ok) atomic_fetch_add(&g_shares[is_fee ? 1 : 0].submitted, 1);
     }
@@ -157,6 +160,14 @@ static bool handle_notify(conn_t *c, const jv *p) {
     memcpy(j->en1, c->en1, 16); j->en1len = c->en1len; j->en2size = c->en2size;
     j->session = c->sid; j->is_fee = c->is_fee;
     j->diff = c->diff; diff_to_target(j->target, c->diff);
+    if (!c->is_fee) {
+        if (c->have_prev && memcmp(c->last_prev, j->prevhash, 32) != 0) {
+            uint32_t ht = job_height(j);
+            if (ht) log_color(C_MAGENTA, "NEW BLOCK on the Bitcoin network - now mining height %u", ht);
+            else    log_color(C_MAGENTA, "NEW BLOCK on the Bitcoin network");
+        }
+        memcpy(c->last_prev, j->prevhash, 32); c->have_prev = true;
+    }
     memcpy(&c->cur, j, sizeof *j); c->have_cur = true;
     job_publish(j);
     LOGD("[%s] new job %s (clean=%d, diff %.6g, %d merkle branches)", c->is_fee ? "fee" : "pool",
@@ -171,12 +182,12 @@ static void handle_submit_result(conn_t *c, const jv *res, const jv *err) {
     const char *who = c->is_fee ? "fee " : "";
     if (res && res->t == J_BOOL && res->b) {
         atomic_fetch_add(&g_shares[idx].accepted, 1);
-        LOGI("%sshare accepted (%llu/%llu)", who, (unsigned long long)g_shares[idx].accepted,
-             (unsigned long long)(g_shares[idx].accepted + g_shares[idx].rejected));
+        log_color(C_BLUE, "%sshare accepted (%llu/%llu)", who, (unsigned long long)g_shares[idx].accepted,
+                  (unsigned long long)(g_shares[idx].accepted + g_shares[idx].rejected));
     } else {
         atomic_fetch_add(&g_shares[idx].rejected, 1);
         const jv *m = json_at(err, 1);
-        LOGW("%sshare rejected: %s", who, json_str(m) ? json_str(m) : "unknown reason");
+        log_color(C_RED, "%sshare rejected: %s", who, json_str(m) ? json_str(m) : "unknown reason");
     }
 }
 

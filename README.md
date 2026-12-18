@@ -35,6 +35,7 @@ make                       # Linux / Termux;  `make windows` cross-builds minerj
 ./minerjmc ... --algo avx2           # force a CPU engine
 ./minerjmc ... --suggest-diff 1       # ask the pool for a lower share difficulty (default: auto, min 0.001)
 ./minerjmc ... --autotune            # measure CPU-only / GPU-only / hybrid for ~12 s, use the fastest
+./minerjmc ... --no-color            # plain output (default: colours on a terminal: submit=yellow, accepted=blue, rejected=red, new block=purple, block found=green)
 ```
 
 Pre-built binaries for Linux (x86-64, ARM64) and Windows are attached to each GitHub release / CI run.

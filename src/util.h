@@ -41,6 +41,14 @@ static inline uint32_t bswap32(uint32_t x) { return __builtin_bswap32(x); }
 uint64_t now_ms(void);
 void     sleep_ms(unsigned ms);
 void     log_msg(int level, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+/* optional ANSI colours (only when stdout is a terminal; --no-color / NO_COLOR disable) */
+#define C_RED     "\x1b[91m"
+#define C_GREEN   "\x1b[92m"
+#define C_YELLOW  "\x1b[93m"
+#define C_BLUE    "\x1b[94m"
+#define C_MAGENTA "\x1b[95m"
+void     log_init_color(bool allow);
+void     log_color(const char *ansi, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 #define LOGD(...) log_msg(3, __VA_ARGS__)
 #define LOGI(...) log_msg(0, __VA_ARGS__)
 #define LOGW(...) log_msg(1, __VA_ARGS__)
