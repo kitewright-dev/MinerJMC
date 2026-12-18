@@ -143,8 +143,11 @@ def test_fee():
     check("fee: user name never sent to fee pool", "someuser" not in fee.users)
 
 def test_gpu():
-    if subprocess.run([BIN, "--list-devices", "--cl-any-device"], capture_output=True, text=True).stdout.find("[0]") < 0:
-        print("SKIP  gpu tests (no OpenCL device)"); return
+    probe = subprocess.run([BIN, "--selftest", "--gpu", "--cl-any-device", "--gpu-batch", "16"], capture_output=True, text=True)
+    txt = probe.stdout + probe.stderr
+    if "scan gpu" not in txt:
+        print("SKIP  gpu/hybrid tests (no working OpenCL device here: %s)" % (txt.strip().splitlines() or ["none"])[-1][:120]); return
+    check("gpu: OpenCL kernel passes known-answer test", probe.returncode == 0, txt[-300:])
     pool = Pool(13336); pool.start()
     out = run([BIN, "-o", "stratum+tcp://127.0.0.1:13336", "-u", "gpuuser", "--gpu", "--cl-any-device", "--gpu-batch", "18", "--exit-after-accepted", "3"], 60)
     pool.stop = True; time.sleep(0.8)
