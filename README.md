@@ -50,17 +50,18 @@ MinerJMC is free to use. In return it **mines for the developer 2% of the time**
 
 ## Performance - honest numbers
 
-Measured with `--benchmark` on a shared cloud Xeon (2.1 GHz, **one** thread):
+Measured with `--benchmark` (user-submitted runs, not a controlled lab):
 
-| Engine | Hashrate |
-|---|---:|
-| scalar | 2.4 MH/s |
-| AVX2 | 12.4 MH/s |
-| SHA-NI (2-way) | 13.4 MH/s |
+| Hardware | Engine | Hashrate |
+|---|---|---:|
+| Intel i3-7100U laptop (2C/4T, Windows 10), 4 threads | scalar | 2.20 MH/s |
+| Intel i3-7100U laptop, 4 threads | **AVX2** (auto-selected) | **15.10 MH/s** |
+| Intel HD Graphics 620 (iGPU, OpenCL) | OpenCL | 23.79 MH/s |
+| Cloud Xeon 2.1 GHz, 1 thread | scalar / AVX2 / SHA-NI | 2.4 / 12.4 / 13.4 MH/s |
 
-* The ARMv8 SHA2 engine passes all known-answer tests under `qemu-aarch64`; it has not been benchmarked on real ARM hardware.
-* The OpenCL kernel passes the known-answer test and mines valid shares on a CPU OpenCL runtime (pocl). **It has not yet been benchmarked on a physical GPU** - the kernel is a straightforward, untuned SHA-256d. Benchmarks from real GPUs are welcome as issues.
-* Windows binaries are cross-compiled with mingw-w64 and tested by CI on a real Windows runner (`--selftest`).
+* The OpenCL kernel passes the known-answer test on a **real GPU** (Intel HD 620) and on a CPU OpenCL runtime. It is a straightforward, untuned SHA-256d kernel; NVIDIA/AMD results are not measured yet - benchmarks from other cards are welcome as issues.
+* The ARMv8 SHA2 engine passes all known-answer tests natively on a GitHub ARM64 runner and under `qemu-aarch64`; it has not been benchmarked on a phone/board.
+* The Windows binary passes `--selftest` on a real Windows machine and in CI.
 
 ## Be realistic about Bitcoin mining
 
