@@ -33,6 +33,7 @@ make                       # Linux / Termux;  `make windows` cross-builds minerj
 ./minerjmc ... --cpu --gpu -t 6      # hybrid with 6 CPU threads
 ./minerjmc ... --gpu-devices 0,2 --gpu-batch 24
 ./minerjmc ... --algo avx2           # force a CPU engine
+./minerjmc ... --suggest-diff 1       # ask the pool for a lower share difficulty (default: auto, min 1)
 ./minerjmc ... --autotune            # measure CPU-only / GPU-only / hybrid for ~12 s, use the fastest
 ```
 
@@ -89,3 +90,7 @@ tests/e2e.py   mock pool + end-to-end tests
 ## License
 
 MIT - see [LICENSE](LICENSE).
+
+## About shares and solo mining
+
+On solo pools such as `solo.ckpool.org` the pool starts you at a high share difficulty (10000 at the time of writing). At 27 MH/s that means one share roughly every 18 days, so the counters stay at 0. MinerJMC therefore asks the pool for a lower difficulty (`mining.suggest_difficulty`, default aims at about one share every ~20 s but never below 1) so you can see that submission works. Shares are **statistics only** on a solo pool: you are paid only if a whole block is found. The pool may ignore or clamp the suggestion.

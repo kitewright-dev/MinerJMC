@@ -4,6 +4,7 @@
 
 share_stats_t g_shares[2];
 atomic_ullong g_gen = 0;
+double g_suggest_diff = 0;
 
 static pthread_mutex_t g_job_mu = PTHREAD_MUTEX_INITIALIZER;
 static job_t  g_job;
@@ -222,6 +223,10 @@ static void run_connection(const pool_cfg_t *cfg, sock_t s, uint64_t deadline) {
     json_escape(cfg->user, u, sizeof u); json_escape(cfg->pass, p, sizeof p);
     snprintf(line, sizeof line, "{\"id\":1,\"method\":\"mining.subscribe\",\"params\":[\"MinerJMC/1.0\"]}");
     bool ok = send_line(c, line);
+    if (ok && g_suggest_diff > 0) {
+        snprintf(line, sizeof line, "{\"id\":3,\"method\":\"mining.suggest_difficulty\",\"params\":[%.8g]}", g_suggest_diff);
+        ok = send_line(c, line);
+    }
     snprintf(line, sizeof line, "{\"id\":2,\"method\":\"mining.authorize\",\"params\":[\"%s\",\"%s\"]}", u, p);
     ok = ok && send_line(c, line);
 

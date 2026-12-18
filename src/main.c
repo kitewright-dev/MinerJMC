@@ -6,7 +6,7 @@
 #include "fee.h"
 #include <signal.h>
 
-#define VERSION "1.1.0"
+#define VERSION "1.1.1"
 
 typedef struct {
     int kind;                    /* 0 = CPU, 1 = GPU */
@@ -244,6 +244,7 @@ static void usage(const char *p) {
 "      --gpu-batch N     GPU batch size as log2 (default 24 = 16M hashes/launch)\n"
 "      --algo NAME       CPU engine: auto|scalar|avx2|sha-ni|arm-sha2\n"
 "      --list-devices    show detected CPU engines and OpenCL GPUs\n"
+"      --suggest-diff D  ask the pool for share difficulty D (default: auto, min 1)\n"
 "      --autotune        measure CPU / GPU / hybrid for a few seconds and pick the fastest\n"
 "      --benchmark [S]   benchmark every engine for S seconds (default 5)\n"
 "      --selftest        run known-answer tests and exit\n"
@@ -274,7 +275,8 @@ static void *controller_thread(void *arg) {
 int main(int argc, char **argv) {
     pool_cfg_t user; memset(&user, 0, sizeof user); snprintf(user.pass, sizeof user.pass, "x");
     const char *url = NULL; int threads = 0; bool want_cpu = false, want_gpu = false, any_cl = false;
-    bool do_list = false, do_bench = false, do_test = false, autotune = false; int bench_secs = 5, batch_log2 = 24;
+    bool do_list = false, do_bench = false, do_test = false, autotune = false, suggest_set = false;
+    double suggest = 0, est_rate = 0; int bench_secs = 5, batch_log2 = 24;
     const char *gpu_sel = NULL; int algo_forced = -1;
     setvbuf(stdout, NULL, _IOLBF, 0);
     genesis_init();
@@ -295,6 +297,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--benchmark")) { do_bench = true; if (i + 1 < argc && argv[i + 1][0] != '-') bench_secs = atoi(argv[++i]); }
         else if (!strcmp(a, "--selftest")) do_test = true;
         else if (!strcmp(a, "--autotune")) autotune = true;
+        else if (!strcmp(a, "--suggest-diff")) { suggest = atof(NEXT()); suggest_set = true; }
         else if (!strcmp(a, "--cl-any-device")) any_cl = true;          /* testing: allow CPU OpenCL devices */
         else if (!strcmp(a, "--exit-after-accepted")) g_exit_after = strtoull(NEXT(), NULL, 10);   /* testing */
         else if (!strcmp(a, "-v") || !strcmp(a, "--verbose")) g_verbose = 1;
@@ -352,6 +355,7 @@ int main(int argc, char **argv) {
         double rc = measure_mix(algo, threads, NULL, 0, T), rg = measure_mix(algo, 0, gpus, ngpu, T), rh = measure_mix(algo, hyb, gpus, ngpu, T);
         char a1[32], a2[32], a3[32]; fmt_rate(rc, a1, sizeof a1); fmt_rate(rg, a2, sizeof a2); fmt_rate(rh, a3, sizeof a3);
         LOGI("autotune: cpu-only %s | gpu-only %s | hybrid %s", a1, a2, a3);
+        est_rate = rc > rg ? (rc > rh ? rc : rh) : (rg > rh ? rg : rh);
         if (rc >= rg && rc >= rh) { use_gpu = false; LOGI("autotune: using CPU only"); }
         else if (rg >= rc && rg >= rh) { use_cpu = false; LOGI("autotune: using GPU only"); }
         else LOGI("autotune: using hybrid CPU + GPU");
@@ -361,6 +365,12 @@ int main(int argc, char **argv) {
     if (!url || !user.user[0]) { usage(argv[0]); return 2; }
     if (!parse_pool_url(url, user.host, sizeof user.host, user.port, sizeof user.port)) { fprintf(stderr, "invalid pool URL '%s' (expected stratum+tcp://host:port)\n", url); return 2; }
     if (use_cpu && use_gpu) threads = threads > ngpu ? threads - ngpu : 1;
+    if (!suggest_set) {                      /* aim for roughly one share every ~20 s, never below 1 */
+        if (est_rate <= 0) est_rate = (use_cpu ? threads * 4e6 : 0) + (use_gpu ? ngpu * 2e7 : 0);
+        suggest = est_rate * 20.0 / 4294967296.0; if (suggest < 1.0) suggest = 1.0; if (suggest > 1e6) suggest = 1e6;
+    }
+    g_suggest_diff = suggest;
+    if (suggest > 0) LOGI("asking the pool for share difficulty %.4g (so shares show up regularly; payout for solo mining is blocks only)", suggest);
 
     signal(SIGINT, on_signal); signal(SIGTERM, on_signal);
     LOGI("MinerJMC %s | mode: %s%s%s", VERSION, use_cpu ? "CPU" : "", use_cpu && use_gpu ? " + " : "", use_gpu ? "GPU" : "");

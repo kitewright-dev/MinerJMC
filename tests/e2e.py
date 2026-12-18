@@ -19,7 +19,7 @@ class Pool(threading.Thread):
         self.srv.bind(("127.0.0.1", port)); self.srv.listen(5)
         self.valid = self.invalid = self.connections = 0
         self.users, self.errors = [], []
-        self.jobs_sent = 0
+        self.jobs_sent = 0; self.suggested = None
         self.lock = threading.Lock(); self.stop = False
     def run(self):
         self.srv.settimeout(0.3)
@@ -66,6 +66,10 @@ class Pool(threading.Thread):
                         send({"id": m["id"], "result": True, "error": None})
                         send({"id": None, "method": "mining.set_difficulty", "params": [self.diff]})
                         n += 1; push(n, True); last_push = time.time()
+                    elif m["method"] == "mining.suggest_difficulty":
+                        self.diff = min(self.diff, float(m["params"][0]))
+                        self.suggested = float(m["params"][0])
+                        send({"id": None, "method": "mining.set_difficulty", "params": [self.diff]})
                     elif m["method"] == "mining.submit":
                         ok, why = self.check(jobs, en1, m["params"])
                         with self.lock:
@@ -117,6 +121,12 @@ def test_cpu_shares():
     check("cpu: user name forwarded", pool.users and pool.users[0] == "testuser", pool.users)
     check("cpu: pool pushed several jobs and miner kept working", pool.jobs_sent >= 2, pool.jobs_sent)
     check("cpu: no fee traffic in short run", "developer fee window starts" not in out)
+
+def test_suggest_diff():
+    pool = Pool(13370, diff=50000.0); pool.start()          # a pool whose default difficulty is far too high
+    out = run([BIN, "-o", "stratum+tcp://127.0.0.1:13370", "-u", "sd", "--cpu", "-t", "2", "--suggest-diff", "0.004", "--exit-after-accepted", "3"], 60)
+    pool.stop = True; time.sleep(0.5)
+    check("suggest-diff: miner lowers the pool difficulty and shares get accepted", pool.suggested == 0.004 and pool.valid >= 3 and pool.invalid == 0, (pool.suggested, pool.valid, pool.invalid, out[-300:]))
 
 def test_algos():
     for algo in ("scalar", "avx2", "sha-ni"):
@@ -175,6 +185,6 @@ def test_reconnect():
 if __name__ == "__main__":
     for b in (BIN, BIN_TEST):
         if not os.path.exists(b): sys.exit("missing %s - run make test-bin first" % b)
-    test_cpu_shares(); test_algos(); test_fee(); test_gpu(); test_reconnect()
+    test_cpu_shares(); test_suggest_diff(); test_algos(); test_fee(); test_gpu(); test_reconnect()
     print("\n%d failed" % len(fails) if fails else "\nALL E2E TESTS PASSED")
     sys.exit(1 if fails else 0)
