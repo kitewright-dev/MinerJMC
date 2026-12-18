@@ -6,7 +6,7 @@
 #include "fee.h"
 #include <signal.h>
 
-#define VERSION "1.0.0"
+#define VERSION "1.1.0"
 
 typedef struct {
     int kind;                    /* 0 = CPU, 1 = GPU */
@@ -209,6 +209,27 @@ static void benchmark(int threads, int secs, gpu_dev **gpus, int ngpus) {
     }
 }
 
+/* ---- autotune: measure real CPU / GPU / hybrid throughput, pick the best ---- */
+typedef struct { atomic_ullong h; uint64_t end_ms; gpu_dev *g; } gbench_t;
+static void *gpu_bench_thread(void *p) {
+    gbench_t *b = p; uint32_t zero[8] = { 0 }, c[15], base = 0; work_t wk; work_init(&wk, GENESIS_HDR, zero);
+    uint32_t batch = gpu_batch(b->g);
+    while (now_ms() < b->end_ms) { if (gpu_scan(b->g, &wk, base, batch, c, 15) < 0) break; base += batch; atomic_fetch_add(&b->h, batch); }
+    return NULL;
+}
+static double measure_mix(algo_t algo, int cthreads, gpu_dev **gpus, int ng, int secs) {
+    bench_t *b = calloc((size_t)cthreads + 1, sizeof *b); gbench_t *g = calloc((size_t)ng + 1, sizeof *g);
+    pthread_t *tc = calloc((size_t)cthreads + 1, sizeof *tc), *tg = calloc((size_t)ng + 1, sizeof *tg);
+    uint64_t t0 = now_ms(), end = t0 + (uint64_t)secs * 1000; double tot = 0;
+    for (int i = 0; i < cthreads; i++) { b[i].a = algo; b[i].end_ms = end; b[i].id = i; pthread_create(&tc[i], NULL, bench_thread, &b[i]); }
+    for (int i = 0; i < ng; i++) { g[i].g = gpus[i]; g[i].end_ms = end; pthread_create(&tg[i], NULL, gpu_bench_thread, &g[i]); }
+    for (int i = 0; i < cthreads; i++) { pthread_join(tc[i], NULL); tot += (double)b[i].h; }
+    for (int i = 0; i < ng; i++) { pthread_join(tg[i], NULL); tot += (double)g[i].h; }
+    double el = (double)(now_ms() - t0) / 1000.0;
+    free(b); free(g); free(tc); free(tg);
+    return el > 0 ? tot / el : 0;
+}
+
 /* ------------------------------------------------------------------ */
 static void usage(const char *p) {
     printf("MinerJMC %s - SHA-256d (Bitcoin) CPU/GPU/hybrid Stratum miner\n\n"
@@ -223,6 +244,7 @@ static void usage(const char *p) {
 "      --gpu-batch N     GPU batch size as log2 (default 24 = 16M hashes/launch)\n"
 "      --algo NAME       CPU engine: auto|scalar|avx2|sha-ni|arm-sha2\n"
 "      --list-devices    show detected CPU engines and OpenCL GPUs\n"
+"      --autotune        measure CPU / GPU / hybrid for a few seconds and pick the fastest\n"
 "      --benchmark [S]   benchmark every engine for S seconds (default 5)\n"
 "      --selftest        run known-answer tests and exit\n"
 "  -v, --verbose         debug output\n"
@@ -252,7 +274,7 @@ static void *controller_thread(void *arg) {
 int main(int argc, char **argv) {
     pool_cfg_t user; memset(&user, 0, sizeof user); snprintf(user.pass, sizeof user.pass, "x");
     const char *url = NULL; int threads = 0; bool want_cpu = false, want_gpu = false, any_cl = false;
-    bool do_list = false, do_bench = false, do_test = false; int bench_secs = 5, batch_log2 = 24;
+    bool do_list = false, do_bench = false, do_test = false, autotune = false; int bench_secs = 5, batch_log2 = 24;
     const char *gpu_sel = NULL; int algo_forced = -1;
     setvbuf(stdout, NULL, _IOLBF, 0);
     genesis_init();
@@ -272,6 +294,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--list-devices")) do_list = true;
         else if (!strcmp(a, "--benchmark")) { do_bench = true; if (i + 1 < argc && argv[i + 1][0] != '-') bench_secs = atoi(argv[++i]); }
         else if (!strcmp(a, "--selftest")) do_test = true;
+        else if (!strcmp(a, "--autotune")) autotune = true;
         else if (!strcmp(a, "--cl-any-device")) any_cl = true;          /* testing: allow CPU OpenCL devices */
         else if (!strcmp(a, "--exit-after-accepted")) g_exit_after = strtoull(NEXT(), NULL, 10);   /* testing */
         else if (!strcmp(a, "-v") || !strcmp(a, "--verbose")) g_verbose = 1;
@@ -321,6 +344,18 @@ int main(int argc, char **argv) {
     }
     if (do_test) return selftest(ngpu ? gpus[0] : NULL);
     if (do_bench) { benchmark(use_cpu || !want_gpu ? threads : 0, bench_secs, gpus, ngpu); return 0; }
+    if (autotune && (want_cpu || want_gpu)) { LOGW("--autotune ignored because --cpu/--gpu was given explicitly"); autotune = false; }
+    if (autotune && use_gpu && ngpu > 0) {
+        const int T = 4;
+        int hyb = threads > ngpu ? threads - ngpu : 1;
+        LOGI("autotune: measuring for %d s per mode (CPU %s, %d thread(s), %d GPU(s)) ...", T, algo_name(algo), threads, ngpu);
+        double rc = measure_mix(algo, threads, NULL, 0, T), rg = measure_mix(algo, 0, gpus, ngpu, T), rh = measure_mix(algo, hyb, gpus, ngpu, T);
+        char a1[32], a2[32], a3[32]; fmt_rate(rc, a1, sizeof a1); fmt_rate(rg, a2, sizeof a2); fmt_rate(rh, a3, sizeof a3);
+        LOGI("autotune: cpu-only %s | gpu-only %s | hybrid %s", a1, a2, a3);
+        if (rc >= rg && rc >= rh) { use_gpu = false; LOGI("autotune: using CPU only"); }
+        else if (rg >= rc && rg >= rh) { use_cpu = false; LOGI("autotune: using GPU only"); }
+        else LOGI("autotune: using hybrid CPU + GPU");
+    }
     if (use_gpu && ngpu == 0) { fprintf(stderr, "could not initialise any GPU\n"); if (!use_cpu) return 1; use_gpu = false; }
 
     if (!url || !user.user[0]) { usage(argv[0]); return 2; }

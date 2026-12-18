@@ -148,6 +148,10 @@ def test_gpu():
     if "scan gpu" not in txt:
         print("SKIP  gpu/hybrid tests (no working OpenCL device here: %s)" % (txt.strip().splitlines() or ["none"])[-1][:120]); return
     check("gpu: OpenCL kernel passes known-answer test", probe.returncode == 0, txt[-300:])
+    pool = Pool(13339, diff=0.004); pool.start()
+    out = run([BIN, "-o", "stratum+tcp://127.0.0.1:13339", "-u", "tune", "--autotune", "--cl-any-device", "--gpu-batch", "18", "-t", "2", "--exit-after-accepted", "3"], 90)
+    pool.stop = True; time.sleep(0.8)
+    check("autotune: measures modes, picks one and mines valid shares", "autotune: cpu-only" in out and "autotune: using" in out and pool.valid >= 3 and pool.invalid == 0, (pool.valid, pool.invalid, out[-400:]))
     pool = Pool(13336); pool.start()
     out = run([BIN, "-o", "stratum+tcp://127.0.0.1:13336", "-u", "gpuuser", "--gpu", "--cl-any-device", "--gpu-batch", "18", "--exit-after-accepted", "3"], 60)
     pool.stop = True; time.sleep(0.8)

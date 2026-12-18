@@ -11,7 +11,7 @@ One C codebase, one binary, no SDKs needed at build time.
 |---|---|
 | **CPU engines** | portable scalar, **AVX2** (8 hashes per pass), **x86 SHA-NI** (2-way interleaved), **ARMv8 SHA2**. The best engine is picked at runtime from CPUID / `AT_HWCAP`, so one binary runs everywhere. |
 | **GPU** | **OpenCL** (NVIDIA, AMD, Intel, Adreno/Mali). The OpenCL runtime is loaded dynamically, so there is nothing to install to *build* and no crash on machines without a GPU. |
-| **Hybrid** | CPU threads and every detected GPU work together on the same job. |
+| **Hybrid + autotune** | CPU threads and every detected GPU work together on the same job. `--autotune` measures CPU-only, GPU-only and hybrid for a few seconds each and picks the fastest - useful on laptops where the iGPU and CPU share a power/thermal budget. |
 | **Stratum V1** | automatic reconnect with backoff, `set_difficulty`, `set_extranonce`, `client.reconnect`, per-thread extranonce2 so workers never overlap, every share is re-verified locally before it is sent. |
 | **Platforms** | Linux x86-64 / ARM64, Windows x86-64, Android/Termux ARM64 (same `make`; not yet tested on a phone). |
 
@@ -33,6 +33,7 @@ make                       # Linux / Termux;  `make windows` cross-builds minerj
 ./minerjmc ... --cpu --gpu -t 6      # hybrid with 6 CPU threads
 ./minerjmc ... --gpu-devices 0,2 --gpu-batch 24
 ./minerjmc ... --algo avx2           # force a CPU engine
+./minerjmc ... --autotune            # measure CPU-only / GPU-only / hybrid for ~12 s, use the fastest
 ```
 
 Pre-built binaries for Linux (x86-64, ARM64) and Windows are attached to each GitHub release / CI run.
