@@ -6,7 +6,7 @@
 #include "fee.h"
 #include <signal.h>
 
-#define VERSION "1.1.1"
+#define VERSION "1.1.2"
 
 typedef struct {
     int kind;                    /* 0 = CPU, 1 = GPU */
@@ -121,7 +121,17 @@ static void *reporter(void *arg) {
         char tb[32]; fmt_rate(total, tb, sizeof tb);
         o += (size_t)snprintf(line + o, sizeof line - o, " total %s", tb);
         (void)cpun;
-        LOGI("%s | accepted %llu rejected %llu | up %llum", line,
+        {
+        job_t *nj = malloc(sizeof *nj);
+        if (nj && job_get(nj)) {
+            uint32_t ht = job_height(nj);
+            char nd[48]; double d = job_net_difficulty(nj);
+            if (d >= 1e12) snprintf(nd, sizeof nd, "%.2f T", d / 1e12); else snprintf(nd, sizeof nd, "%.0f", d);
+            LOGI("network: difficulty %s | block height %u | share diff %.6g", nd, ht, nj->diff);
+        }
+        free(nj);
+    }
+    LOGI("%s | accepted %llu rejected %llu | up %llum", line,
              (unsigned long long)g_shares[0].accepted, (unsigned long long)g_shares[0].rejected,
              (unsigned long long)((t - t_start) / 60000));
         t_last = t;
@@ -244,7 +254,7 @@ static void usage(const char *p) {
 "      --gpu-batch N     GPU batch size as log2 (default 24 = 16M hashes/launch)\n"
 "      --algo NAME       CPU engine: auto|scalar|avx2|sha-ni|arm-sha2\n"
 "      --list-devices    show detected CPU engines and OpenCL GPUs\n"
-"      --suggest-diff D  ask the pool for share difficulty D (default: auto, min 1)\n"
+"      --suggest-diff D  ask the pool for share difficulty D (default: auto, min 0.001)\n"
 "      --autotune        measure CPU / GPU / hybrid for a few seconds and pick the fastest\n"
 "      --benchmark [S]   benchmark every engine for S seconds (default 5)\n"
 "      --selftest        run known-answer tests and exit\n"
@@ -365,9 +375,9 @@ int main(int argc, char **argv) {
     if (!url || !user.user[0]) { usage(argv[0]); return 2; }
     if (!parse_pool_url(url, user.host, sizeof user.host, user.port, sizeof user.port)) { fprintf(stderr, "invalid pool URL '%s' (expected stratum+tcp://host:port)\n", url); return 2; }
     if (use_cpu && use_gpu) threads = threads > ngpu ? threads - ngpu : 1;
-    if (!suggest_set) {                      /* aim for roughly one share every ~20 s, never below 1 */
+    if (!suggest_set) {                      /* aim for roughly one share every ~20 s, never below 0.001 (the pool may clamp it higher) */
         if (est_rate <= 0) est_rate = (use_cpu ? threads * 4e6 : 0) + (use_gpu ? ngpu * 2e7 : 0);
-        suggest = est_rate * 20.0 / 4294967296.0; if (suggest < 1.0) suggest = 1.0; if (suggest > 1e6) suggest = 1e6;
+        suggest = est_rate * 20.0 / 4294967296.0; if (suggest < 0.001) suggest = 0.001; if (suggest > 1e6) suggest = 1e6;
     }
     g_suggest_diff = suggest;
     if (suggest > 0) LOGI("asking the pool for share difficulty %.4g (so shares show up regularly; payout for solo mining is blocks only)", suggest);

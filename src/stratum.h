@@ -33,6 +33,8 @@ extern share_stats_t g_shares[2];            /* [0] user, [1] developer fee */
 extern atomic_ullong g_gen;
 extern double g_suggest_diff;                 /* >0: ask the pool for this share difficulty */
 
+double job_net_difficulty(const job_t *j);   /* from nbits */
+uint32_t job_height(const job_t *j);         /* BIP34 height, 0 = unknown */
 bool job_get(job_t *out);                    /* false when no valid job */
 void job_invalidate(void);
 bool build_header(const job_t *j, uint64_t en2, uint8_t hdr[80], char en2hex[40]);

@@ -1,6 +1,7 @@
 #include "stratum.h"
 #include "sha256.h"
 #include "json.h"
+#include <math.h>
 
 share_stats_t g_shares[2];
 atomic_ullong g_gen = 0;
@@ -23,6 +24,25 @@ typedef struct {
 
 static pthread_mutex_t g_conn_mu = PTHREAD_MUTEX_INITIALIZER;
 static conn_t *g_conn = NULL;
+
+/* network difficulty from compact nbits (header byte order) */
+double job_net_difficulty(const job_t *j) {
+    uint32_t bits = j->nbits[0] | j->nbits[1] << 8 | j->nbits[2] << 16 | (uint32_t)j->nbits[3] << 24;
+    uint32_t exp = bits >> 24, mant = bits & 0x7fffff;
+    if (!mant) return 0;
+    return (65535.0 / (double)mant) * pow(256.0, (double)29 - (double)exp);
+}
+
+/* block height from the BIP34 push at the start of the coinbase scriptSig; 0 = unknown */
+uint32_t job_height(const job_t *j) {
+    /* coinb1: version(4) vin_count(1) prevout(36) scriptlen(1) push_len(1) height(LE) */
+    if (j->c1 < 44) return 0;
+    if (j->coinb1[4] != 1 || j->coinb1[41] >= 0xfd) return 0;
+    unsigned n = j->coinb1[42];
+    if (n < 1 || n > 4 || (size_t)43 + n > j->c1) return 0;
+    uint32_t h = 0; for (unsigned i = 0; i < n; i++) h |= (uint32_t)j->coinb1[43 + i] << (8 * i);
+    return h;
+}
 
 bool job_get(job_t *out) {
     pthread_mutex_lock(&g_job_mu);
@@ -200,6 +220,12 @@ static bool handle_line(conn_t *c, const char *line) {
             if (res && res->t == J_BOOL && res->b) {
                 pthread_mutex_lock(&g_conn_mu); c->authorized = true; pthread_mutex_unlock(&g_conn_mu);
                 LOGI("[%s] authorized on %s:%s", c->is_fee ? "fee" : "pool", c->cfg->host, c->cfg->port);
+                if (g_suggest_diff > 0) {
+                    char sl[160];
+                    snprintf(sl, sizeof sl, "{\"id\":3,\"method\":\"mining.suggest_difficulty\",\"params\":[%.8g]}", g_suggest_diff);
+                    pthread_mutex_lock(&g_conn_mu); send_line(c, sl); pthread_mutex_unlock(&g_conn_mu);
+                    LOGI("[%s] suggested share difficulty %.6g", c->is_fee ? "fee" : "pool", g_suggest_diff);
+                }
             } else { const jv *em = json_at(err, 1); LOGE("authorization rejected: %s", json_str(em) ? json_str(em) : "unknown"); keep = false; }
         } else if (n >= 100) handle_submit_result(c, res, err);
     }
@@ -223,10 +249,8 @@ static void run_connection(const pool_cfg_t *cfg, sock_t s, uint64_t deadline) {
     json_escape(cfg->user, u, sizeof u); json_escape(cfg->pass, p, sizeof p);
     snprintf(line, sizeof line, "{\"id\":1,\"method\":\"mining.subscribe\",\"params\":[\"MinerJMC/1.0\"]}");
     bool ok = send_line(c, line);
-    if (ok && g_suggest_diff > 0) {
-        snprintf(line, sizeof line, "{\"id\":3,\"method\":\"mining.suggest_difficulty\",\"params\":[%.8g]}", g_suggest_diff);
-        ok = send_line(c, line);
-    }
+    /* NOTE: mining.suggest_difficulty is sent AFTER the pool accepted our authorize
+     * (see handle_line, id 2). ckpool ignores it when it arrives before authorization. */
     snprintf(line, sizeof line, "{\"id\":2,\"method\":\"mining.authorize\",\"params\":[\"%s\",\"%s\"]}", u, p);
     ok = ok && send_line(c, line);
 
