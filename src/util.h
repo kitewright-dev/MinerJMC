@@ -47,6 +47,11 @@ void     log_msg(int level, const char *fmt, ...) __attribute__((format(printf, 
 #define C_YELLOW  "\x1b[93m"
 #define C_BLUE    "\x1b[94m"
 #define C_MAGENTA "\x1b[95m"
+#define C_CYAN    "\x1b[1;96m"
+#define C_WHITE   "\x1b[1;97m"
+#define C_DIM     "\x1b[90m"
+#define C_RESET   "\x1b[0m"
+const char *log_col(const char *ansi);   /* ansi code, or "" when colours are off */
 void     log_init_color(bool allow);
 void     log_color(const char *ansi, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 #define LOGD(...) log_msg(3, __VA_ARGS__)

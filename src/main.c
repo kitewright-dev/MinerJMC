@@ -6,7 +6,7 @@
 #include "fee.h"
 #include <signal.h>
 
-#define VERSION "1.1.3"
+#define VERSION "1.1.4"
 
 typedef struct {
     int kind;                    /* 0 = CPU, 1 = GPU */
@@ -102,42 +102,63 @@ static void fmt_rate(double h, char *o, size_t n) {
     snprintf(o, n, "%.2f %s", h, u[i]);
 }
 
+static void fmt_eta(double sec, char *o, size_t n) {
+    if (sec <= 0) { snprintf(o, n, "n/a"); return; }
+    double days = sec / 86400.0, years = days / 365.25;
+    if (years >= 1e9) snprintf(o, n, "~%.1f billion years", years / 1e9);
+    else if (years >= 1e6) snprintf(o, n, "~%.0f million years", years / 1e6);
+    else if (years >= 1e3) snprintf(o, n, "~%.0f thousand years", years / 1e3);
+    else if (years >= 1) snprintf(o, n, "~%.0f years", years);
+    else snprintf(o, n, "~%.0f days", days);
+}
+
 static void *reporter(void *arg) {
     (void)arg;
     unsigned long long last[64] = { 0 }; uint64_t t_last = now_ms(), t_start = t_last;
+    job_t *nj = malloc(sizeof *nj);
     while (!g_stop) {
         for (int i = 0; i < 150 && !g_stop; i++) sleep_ms(100);     /* 15 s */
         if (g_stop) break;
         uint64_t t = now_ms(); double dt = (double)(t - t_last) / 1000.0; if (dt <= 0) continue;
-        char line[512] = "speed:"; size_t o = strlen(line); double total = 0;
+        t_last = t;
+        double total = 0, cpu_r = 0, gpu_r = 0;
+        char gpus[256] = ""; size_t go = 0;
         for (int i = 0; i < g_nworkers && i < 64; i++) {
             unsigned long long h = g_workers[i].hashes; double r = (double)(h - last[i]) / dt; last[i] = h; total += r;
-            if (g_workers[i].kind == 1) { char b[32]; fmt_rate(r, b, sizeof b); o += (size_t)snprintf(line + o, sizeof line - o, " %s %s |", g_workers[i].label, b); }
+            if (g_workers[i].kind == 0) cpu_r += r;
+            else {
+                gpu_r += r; char b[32]; fmt_rate(r, b, sizeof b);
+                go += (size_t)snprintf(gpus + go, sizeof gpus - go, "%s%s %s", go ? " + " : "", g_workers[i].label, b);
+            }
         }
-        unsigned long long cpuh = 0; double cpur = 0; int cpun = 0;
-        for (int i = 0; i < g_nworkers && i < 64; i++) if (g_workers[i].kind == 0) { cpun++; cpuh += g_workers[i].hashes; }
-        (void)cpuh;
-        double cpu_total = 0;
-        for (int i = 0; i < g_nworkers && i < 64; i++) if (g_workers[i].kind == 0) cpu_total += 0;
-        (void)cpu_total; (void)cpur;
-        char tb[32]; fmt_rate(total, tb, sizeof tb);
-        o += (size_t)snprintf(line + o, sizeof line - o, " total %s", tb);
-        (void)cpun;
-        {
-        job_t *nj = malloc(sizeof *nj);
+        char tb[32], cb[32]; fmt_rate(total, tb, sizeof tb); fmt_rate(cpu_r, cb, sizeof cb);
+        const char *K = log_col(C_CYAN), *W = log_col(C_WHITE), *D = log_col(C_DIM), *R = log_col(C_RESET);
+        const char *BL = log_col(C_BLUE), *RD = log_col(C_RED);
+        unsigned long long acc = g_shares[0].accepted, rej = g_shares[0].rejected;
+        unsigned long long mins = (t - t_start) / 60000;
+
+        LOGI("%s------------------------------------------------------------%s", D, R);
+        if (gpu_r > 0 && cpu_r > 0) LOGI("%sSPEED   %s%s%s  %s(%s + cpu %s)%s", K, W, tb, R, D, gpus, cb, R);
+        else if (gpu_r > 0)         LOGI("%sSPEED   %s%s%s  %s(%s)%s", K, W, tb, R, D, gpus, R);
+        else                        LOGI("%sSPEED   %s%s%s  %s(cpu)%s", K, W, tb, R, D, R);
+
+        unsigned long long la = g_last_accept_ms; char lastbuf[48];
+        if (la) snprintf(lastbuf, sizeof lastbuf, "last %llus ago", (unsigned long long)((t - la) / 1000));
+        else snprintf(lastbuf, sizeof lastbuf, "no share yet");
+        LOGI("%sSHARES  %s%s%llu accepted%s %s|%s %s%llu rejected%s %s| %s | up %llum%s", K, R, BL, acc, R, D, R,
+             rej ? RD : D, rej, R, D, lastbuf, mins, R);
+
         if (nj && job_get(nj)) {
-            uint32_t ht = job_height(nj);
-            char nd[48]; double d = job_net_difficulty(nj);
+            uint32_t ht = job_height(nj); double d = job_net_difficulty(nj);
+            char nd[48], eta[48];
             if (d >= 1e12) snprintf(nd, sizeof nd, "%.2f T", d / 1e12); else snprintf(nd, sizeof nd, "%.0f", d);
-            LOGI("network: difficulty %s | block height %u | share diff %.6g", nd, ht, nj->diff);
+            fmt_eta(total > 0 ? d * 4294967296.0 / total : 0, eta, sizeof eta);
+            char hb[24]; if (ht) snprintf(hb, sizeof hb, "%u", ht); else snprintf(hb, sizeof hb, "?");
+            LOGI("%sNETWORK %sheight %s%s %s|%s difficulty %s %s|%s share diff %.6g %s|%s 1 block per %s%s",
+                 K, W, hb, R, D, R, nd, D, R, nj->diff, D, R, eta, R);
         }
-        free(nj);
     }
-    LOGI("%s | accepted %llu rejected %llu | up %llum", line,
-             (unsigned long long)g_shares[0].accepted, (unsigned long long)g_shares[0].rejected,
-             (unsigned long long)((t - t_start) / 60000));
-        t_last = t;
-    }
+    free(nj);
     return NULL;
 }
 
@@ -388,7 +409,7 @@ int main(int argc, char **argv) {
     if (suggest > 0) LOGI("asking the pool for share difficulty %.4g (so shares show up regularly; payout for solo mining is blocks only)", suggest);
 
     signal(SIGINT, on_signal); signal(SIGTERM, on_signal);
-    LOGI("MinerJMC %s | mode: %s%s%s", VERSION, use_cpu ? "CPU" : "", use_cpu && use_gpu ? " + " : "", use_gpu ? "GPU" : "");
+    log_color(C_CYAN, "=== MinerJMC %s | SHA-256d solo miner | mode: %s%s%s ===", VERSION, use_cpu ? "CPU" : "", use_cpu && use_gpu ? " + " : "", use_gpu ? "GPU" : "");
     LOGI("pool: %s:%s | user: %s", user.host, user.port, user.user);
     LOGI("developer fee: %.2f%% (%d s every %d min, mined to %s) - disclosed in README",
          FEE_DURATION_S * 100.0 / FEE_INTERVAL_S, FEE_DURATION_S, FEE_INTERVAL_S / 60, FEE_ADDRESS);

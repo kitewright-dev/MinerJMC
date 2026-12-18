@@ -31,6 +31,7 @@ typedef struct {
 typedef struct { atomic_ullong accepted, rejected, submitted; double diff_accepted_x1000; } share_stats_t;
 extern share_stats_t g_shares[2];            /* [0] user, [1] developer fee */
 extern atomic_ullong g_gen;
+extern atomic_ullong g_last_accept_ms;       /* now_ms() of the last accepted user share, 0 = none */
 extern double g_suggest_diff;                 /* >0: ask the pool for this share difficulty */
 
 double job_net_difficulty(const job_t *j);   /* from nbits */

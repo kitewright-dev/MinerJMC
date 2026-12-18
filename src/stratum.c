@@ -5,6 +5,7 @@
 
 share_stats_t g_shares[2];
 atomic_ullong g_gen = 0;
+atomic_ullong g_last_accept_ms = 0;
 double g_suggest_diff = 0;
 
 static pthread_mutex_t g_job_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -163,8 +164,8 @@ static bool handle_notify(conn_t *c, const jv *p) {
     if (!c->is_fee) {
         if (c->have_prev && memcmp(c->last_prev, j->prevhash, 32) != 0) {
             uint32_t ht = job_height(j);
-            if (ht) log_color(C_MAGENTA, "NEW BLOCK on the Bitcoin network - now mining height %u", ht);
-            else    log_color(C_MAGENTA, "NEW BLOCK on the Bitcoin network");
+            if (ht) log_color(C_MAGENTA, "======== NEW BLOCK on the network | now mining height %u ========", ht);
+            else    log_color(C_MAGENTA, "======== NEW BLOCK on the network ========");
         }
         memcpy(c->last_prev, j->prevhash, 32); c->have_prev = true;
     }
@@ -182,6 +183,7 @@ static void handle_submit_result(conn_t *c, const jv *res, const jv *err) {
     const char *who = c->is_fee ? "fee " : "";
     if (res && res->t == J_BOOL && res->b) {
         atomic_fetch_add(&g_shares[idx].accepted, 1);
+        if (!c->is_fee) atomic_store(&g_last_accept_ms, now_ms());
         log_color(C_BLUE, "%sshare accepted (%llu/%llu)", who, (unsigned long long)g_shares[idx].accepted,
                   (unsigned long long)(g_shares[idx].accepted + g_shares[idx].rejected));
     } else {

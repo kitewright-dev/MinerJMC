@@ -37,6 +37,8 @@ void log_init_color(bool allow) {
 #endif
 }
 
+const char *log_col(const char *ansi) { return g_color ? ansi : ""; }
+
 void log_color(const char *ansi, const char *fmt, ...) {
     char ts[32]; time_t t = time(NULL); struct tm tmv;
 #ifdef _WIN32
