@@ -7,7 +7,7 @@
 #include <signal.h>
 #include <math.h>
 
-#define VERSION "1.1.5"
+#define VERSION "1.1.6"
 
 typedef struct {
     int kind;                    /* 0 = CPU, 1 = GPU */
