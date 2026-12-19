@@ -5,8 +5,9 @@
 #include "gpu_cl.h"
 #include "fee.h"
 #include <signal.h>
+#include <math.h>
 
-#define VERSION "1.1.4"
+#define VERSION "1.1.5"
 
 typedef struct {
     int kind;                    /* 0 = CPU, 1 = GPU */
@@ -42,14 +43,19 @@ static void handle_candidate(const job_t *job, const uint8_t hdr[80], const char
     header_hash_with_nonce(hdr, nonce, h);
     if (!hash_meets_target(h, job->target)) { LOGD("candidate %08x failed verification (ignored)", nonce); return; }
     uint32_t net[8]; nbits_to_target(job->nbits, net);
+    bool is_block = false;
     if (hash_meets_target(h, net)) {
+        is_block = true;
         atomic_fetch_add(&g_blocks, 1);
         log_color(C_GREEN, "=====================================================");
         log_color(C_GREEN, "*** BLOCK FOUND! (nonce %08x) - submitting to the pool ***", nonce);
         log_color(C_GREEN, "=====================================================");
     }
-    if (!share_submit(job->session, job->id, en2hex, job->ntime_hex, nonce, job->is_fee))
-        LOGD("share dropped (connection changed)");
+    if (!share_submit(job->session, job->id, en2hex, job->ntime_hex, nonce, job->is_fee)) {
+        /* never drop a found share silently - a block candidate must be visible */
+        if (is_block) log_color(C_RED, "!!! the block candidate (job %s, nonce %08x) could NOT be sent: the pool connection changed !!!", job->id, nonce);
+        else LOGW("share found but not sent (pool connection changed)");
+    }
 }
 
 static void *cpu_worker(void *arg) {
@@ -147,6 +153,15 @@ static void *reporter(void *arg) {
         else snprintf(lastbuf, sizeof lastbuf, "no share yet");
         LOGI("%sSHARES  %s%s%llu accepted%s %s|%s %s%llu rejected%s %s| %s | up %llum%s", K, R, BL, acc, R, D, R,
              rej ? RD : D, rej, R, D, lastbuf, mins, R);
+
+        /* what the pool really credited us with (accepted shares x their difficulty), averaged since start.
+         * SPEED above is what this machine computed; if this is far lower for hours, the machine is
+         * losing time (sleep, power saving, thermal throttling, pool disconnects). */
+        if (acc >= 10 && t > t_start) {
+            double credited = g_shares[0].diff_accepted_x1000 / 1000.0 * 4294967296.0 / ((double)(t - t_start) / 1000.0);
+            char eb[32]; fmt_rate(credited, eb, sizeof eb);
+            LOGI("%sPOOL    %scredited ~%s%s  %s(average since start, +/-%.0f%% statistical error)%s", K, W, eb, R, D, 100.0 / sqrt((double)acc), R);
+        }
 
         if (nj && job_get(nj)) {
             uint32_t ht = job_height(nj); double d = job_net_difficulty(nj);
@@ -381,8 +396,8 @@ int main(int argc, char **argv) {
                 if (d) gpus[ngpu++] = d; else fprintf(stderr, "GPU %d: %s\n", sel[i], err);
             }
     }
-    if (do_test) return selftest(ngpu ? gpus[0] : NULL);
-    if (do_bench) { benchmark(use_cpu || !want_gpu ? threads : 0, bench_secs, gpus, ngpu); return 0; }
+    if (do_test) { int rc = selftest(ngpu ? gpus[0] : NULL); for (int i = 0; i < ngpu; i++) gpu_close(gpus[i]); return rc; }
+    if (do_bench) { benchmark(use_cpu || !want_gpu ? threads : 0, bench_secs, gpus, ngpu); for (int i = 0; i < ngpu; i++) gpu_close(gpus[i]); return 0; }
     if (autotune && (want_cpu || want_gpu)) { LOGW("--autotune ignored because --cpu/--gpu was given explicitly"); autotune = false; }
     if (autotune && use_gpu && ngpu > 0) {
         const int T = 4;

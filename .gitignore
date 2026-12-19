@@ -3,3 +3,5 @@ minerjmc-test
 minerjmc.exe
 *.o
 build/
+__pycache__/
+*.pyc

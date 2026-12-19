@@ -183,6 +183,7 @@ static void handle_submit_result(conn_t *c, const jv *res, const jv *err) {
     const char *who = c->is_fee ? "fee " : "";
     if (res && res->t == J_BOOL && res->b) {
         atomic_fetch_add(&g_shares[idx].accepted, 1);
+        g_shares[idx].diff_accepted_x1000 += c->diff * 1000.0;     /* only this thread writes it */
         if (!c->is_fee) atomic_store(&g_last_accept_ms, now_ms());
         log_color(C_BLUE, "%sshare accepted (%llu/%llu)", who, (unsigned long long)g_shares[idx].accepted,
                   (unsigned long long)(g_shares[idx].accepted + g_shares[idx].rejected));

@@ -171,6 +171,17 @@ def test_gpu():
     pool.stop = True; time.sleep(0.5)
     check("hybrid (CPU+GPU): valid shares", pool.valid >= 6 and pool.invalid == 0 and "CPU + GPU" in out, (pool.valid, pool.invalid, pool.errors[:3], out[-400:]))
 
+def test_credited_rate():
+    """the 'POOL credited' rate (accepted shares x difficulty) must agree with the computed SPEED"""
+    import re
+    pool = Pool(13341, diff=0.0005); pool.start()
+    out = run([BIN, "-o", "stratum+tcp://127.0.0.1:13341", "-u", "cr", "--cpu", "-t", "2", "--no-color", "--suggest-diff", "0.0005"], 21,
+              wait_for=lambda: False)
+    pool.stop = True; time.sleep(0.3)
+    sp = re.findall(r"SPEED\s+([\d.]+) MH/s", out); cr = re.findall(r"credited ~([\d.]+) MH/s", out)
+    ok = bool(sp and cr) and 0.7 < float(cr[-1]) / float(sp[-1]) < 1.4
+    check("credited rate: POOL line agrees with SPEED (within 30%)", ok, (sp[-2:], cr[-2:], out[-400:]))
+
 def test_reconnect():
     pool = Pool(13338); pool.start()
     p = subprocess.Popen([BIN, "-o", "stratum+tcp://127.0.0.1:13338", "-u", "r", "--cpu", "-t", "1"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -185,6 +196,6 @@ def test_reconnect():
 if __name__ == "__main__":
     for b in (BIN, BIN_TEST):
         if not os.path.exists(b): sys.exit("missing %s - run make test-bin first" % b)
-    test_cpu_shares(); test_suggest_diff(); test_algos(); test_fee(); test_gpu(); test_reconnect()
+    test_cpu_shares(); test_suggest_diff(); test_algos(); test_fee(); test_gpu(); test_credited_rate(); test_reconnect()
     print("\n%d failed" % len(fails) if fails else "\nALL E2E TESTS PASSED")
     sys.exit(1 if fails else 0)

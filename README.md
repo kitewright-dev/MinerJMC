@@ -94,4 +94,17 @@ MIT - see [LICENSE](LICENSE).
 
 ## About shares and solo mining
 
-On solo pools such as `solo.ckpool.org` the pool starts you at a high share difficulty (10000 at the time of writing). At 27 MH/s that means one share roughly every 18 days, so the counters stay at 0. MinerJMC therefore asks the pool for a lower difficulty (`mining.suggest_difficulty`, default aims at about one share every ~20 s but never below 0.001; the pool may clamp it higher) so you can see that submission works. Shares are **statistics only** on a solo pool: you are paid only if a whole block is found. The pool may ignore or clamp the suggestion.
+On solo pools such as `solo.ckpool.org` the pool starts you at a high share difficulty (10000 at the time of writing). At 27 MH/s that means one share roughly every 18 days, so the counters stay at 0. MinerJMC therefore asks the pool for a lower difficulty (`mining.suggest_difficulty`, default aims at about one share every ~20 s but never below 0.001; the pool may clamp it higher) so you can see that submission works. Shares are **statistics only** on a solo pool: you are paid only if a whole block is found. The pool may ignore or clamp the suggestion: `solo.ckpool.org` never goes below difficulty 1, which at ~27 MH/s still means about one share every 2-3 minutes (not every ~20 s).
+
+## Reading the status lines
+
+```
+SPEED   27.40 MH/s  (gpu0 21.11 MH/s + cpu 6.28 MH/s)    what this machine computed in the last 15 s
+SHARES  315 accepted | 0 rejected | last 0s ago | up 1171m
+POOL    credited ~19.80 MH/s  (average since start, +/-6% statistical error)
+NETWORK height 980766 | difficulty 134.68 T | share diff 1 | 1 block per ~671 million years
+```
+
+`POOL credited` is what the pool really counted (accepted shares x difficulty), averaged since start. It is the honest number: it includes every minute the miner was not hashing. If it stays far below `SPEED` for hours, the machine is losing time: Windows sleep or a power-saving plan, running on battery, thermal throttling, or pool disconnects. Use a high-performance power plan, keep the laptop plugged in, and never let it sleep.
+
+A found share that could not be sent because the pool connection changed is now logged as a warning (a block candidate in red) instead of being dropped silently.
