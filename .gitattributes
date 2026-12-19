@@ -1,0 +1,4 @@
+# Windows scripts must stay CRLF inside the repo itself: cmd.exe breaks goto / call :label on LF-only files.
+*.bat -text
+*.cmd -text
+*.ps1 -text

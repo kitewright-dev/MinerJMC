@@ -118,6 +118,14 @@ static void fmt_eta(double sec, char *o, size_t n) {
     else snprintf(o, n, "~%.0f days", days);
 }
 
+static void fmt_dur(double sec, char *o, size_t n) {
+    if (sec <= 0) { snprintf(o, n, "n/a"); return; }
+    if (sec < 90) snprintf(o, n, "%.0f s", sec);
+    else if (sec < 5400) snprintf(o, n, "%.0f min", sec / 60.0);
+    else if (sec < 172800) snprintf(o, n, "%.1f h", sec / 3600.0);
+    else fmt_eta(sec, o, n);
+}
+
 static void *reporter(void *arg) {
     (void)arg;
     unsigned long long last[64] = { 0 }; uint64_t t_last = now_ms(), t_start = t_last;
@@ -156,14 +164,24 @@ static void *reporter(void *arg) {
 
         /* what the pool really credited us with (accepted shares x their difficulty), averaged since start.
          * SPEED above is what this machine computed; if this is far lower for hours, the machine is
-         * losing time (sleep, power saving, thermal throttling, pool disconnects). */
-        if (acc >= 10 && t > t_start) {
-            double credited = g_shares[0].diff_accepted_x1000 / 1000.0 * 4294967296.0 / ((double)(t - t_start) / 1000.0);
+         * losing time (sleep, power saving, thermal throttling, pool disconnects).
+         * Shown from the first accepted share (rough until ~10 shares); with 0 shares we say why. */
+        bool have_job = nj && job_get(nj);
+        double secs = (double)(t - t_start) / 1000.0;
+        if (acc >= 1 && secs > 0) {
+            double credited = g_shares[0].diff_accepted_x1000 / 1000.0 * 4294967296.0 / secs;
             char eb[32]; fmt_rate(credited, eb, sizeof eb);
-            LOGI("%sPOOL    %scredited ~%s%s  %s(average since start, +/-%.0f%% statistical error)%s", K, W, eb, R, D, 100.0 / sqrt((double)acc), R);
+            if (acc >= 10)
+                LOGI("%sPOOL    %scredited ~%s%s  %s(average since start, +/-%.0f%% statistical error)%s", K, W, eb, R, D, 100.0 / sqrt((double)acc), R);
+            else
+                LOGI("%sPOOL    %scredited ~%s%s  %s(only %llu share%s so far - rough, reliable after ~10)%s", K, W, eb, R, D, acc, acc == 1 ? "" : "s", R);
+        } else if (have_job && total > 0) {
+            char sb[48]; fmt_dur(nj->diff * 4294967296.0 / total, sb, sizeof sb);
+            LOGI("%sPOOL    %sno share yet%s  %s(share difficulty %.6g = about 1 share per %s at this speed; the pool may ignore the lowered-difficulty request)%s",
+                 K, W, R, D, nj->diff, sb, R);
         }
 
-        if (nj && job_get(nj)) {
+        if (have_job) {
             uint32_t ht = job_height(nj); double d = job_net_difficulty(nj);
             char nd[48], eta[48];
             if (d >= 1e12) snprintf(nd, sizeof nd, "%.2f T", d / 1e12); else snprintf(nd, sizeof nd, "%.0f", d);
