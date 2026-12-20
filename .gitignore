@@ -5,3 +5,4 @@ minerjmc.exe
 build/
 __pycache__/
 *.pyc
+BLOCK_FOUND.txt
