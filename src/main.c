@@ -10,7 +10,7 @@
 #include <windows.h>
 #endif
 
-#define VERSION "1.1.8"
+#define VERSION "1.1.9"
 
 typedef struct {
     int kind;                    /* 0 = CPU, 1 = GPU */
@@ -34,6 +34,8 @@ static char g_wallet[192];                 /* payout address (login without ".wo
 static void on_signal(int s) { (void)s; atomic_store(&g_stop, true); }
 static double g_max_pool_diff = 0;      /* >0: give up (exit code 42) if the pool keeps our share difficulty above this */
 static int g_exit_code = 0;
+static char g_pool_label[300] = "";      /* host:port shown in the status header */
+#define POOL_LINE_MIN_SHARES 3          /* the POOL line appears after this many accepted shares */
 #define EXIT_POOL_DIFF 42
 
 /* compact "nbits" -> 256-bit LE-word target */
@@ -164,14 +166,6 @@ static void fmt_eta(double sec, char *o, size_t n) {
     else snprintf(o, n, "~%.0f days", days);
 }
 
-static void fmt_dur(double sec, char *o, size_t n) {
-    if (sec <= 0) { snprintf(o, n, "n/a"); return; }
-    if (sec < 90) snprintf(o, n, "%.0f s", sec);
-    else if (sec < 5400) snprintf(o, n, "%.0f min", sec / 60.0);
-    else if (sec < 172800) snprintf(o, n, "%.1f h", sec / 3600.0);
-    else fmt_eta(sec, o, n);
-}
-
 static void fmt_up(unsigned long long mins, char *o, size_t n) {
     if (mins < 60) snprintf(o, n, "%llum", mins);
     else if (mins < 2880) snprintf(o, n, "%lluh %02llum", mins / 60, mins % 60);
@@ -199,11 +193,12 @@ static void *reporter(void *arg) {
         }
         char tb[32], cb[32]; fmt_rate(total, tb, sizeof tb); fmt_rate(cpu_r, cb, sizeof cb);
         const char *K = log_col(C_CYAN), *W = log_col(C_WHITE), *D = log_col(C_DIM), *R = log_col(C_RESET);
-        const char *BL = log_col(C_BLUE), *RD = log_col(C_RED);
+        const char *RD = log_col(C_RED);
         unsigned long long acc = g_shares[0].accepted, rej = g_shares[0].rejected;
         unsigned long long mins = (t - t_start) / 60000;
 
-        LOGI("%s------------------------------------------------------------%s", D, R);
+        const char *GR = log_col(C_GREEN);
+        LOGI("%s------------------%s MinerJMC %s %s|%s %s %s------------------%s", D, K, VERSION, D, W, g_pool_label, D, R);
         if (gpu_r > 0 && cpu_r > 0) LOGI("%sSPEED   %s%s%s  %s(%s + cpu %s)%s", K, W, tb, R, D, gpus, cb, R);
         else if (gpu_r > 0)         LOGI("%sSPEED   %s%s%s  %s(%s)%s", K, W, tb, R, D, gpus, R);
         else                        LOGI("%sSPEED   %s%s%s  %s(cpu)%s", K, W, tb, R, D, R);
@@ -212,13 +207,13 @@ static void *reporter(void *arg) {
         if (la) snprintf(lastbuf, sizeof lastbuf, "last %llus ago", (unsigned long long)((t - la) / 1000));
         else snprintf(lastbuf, sizeof lastbuf, "no share yet");
         unsigned long long nblk = g_blocks; char upb[32]; fmt_up(mins, upb, sizeof upb);
-        LOGI("%sSHARES  %s%s%llu accepted%s %s|%s %s%llu rejected%s %s|%s %sblocks %llu%s %s| %s | up %s%s", K, R, BL, acc, R, D, R,
-             rej ? RD : D, rej, R, D, R, nblk ? log_col(C_GREEN) : D, nblk, R, D, lastbuf, upb, R);
+        LOGI("%sSHARES  %s%s%llu accepted%s %s|%s %s%llu rejected%s %s|%s %sblocks %llu%s %s| %s | up %s%s", K, R, acc ? GR : D, acc, R, D, R,
+             rej ? RD : D, rej, R, D, R, nblk ? GR : D, nblk, R, D, lastbuf, upb, R);
 
         /* what the pool really credited us with (accepted shares x their difficulty), averaged since start.
          * SPEED above is what this machine computed; if this is far lower for hours, the machine is
          * losing time (sleep, power saving, thermal throttling, pool disconnects).
-         * Shown from the first accepted share (rough until ~10 shares); with 0 shares we say why. */
+         * Shown only after a few accepted shares, so the number means something. */
         bool have_job = nj && job_get(nj);
         /* --max-pool-diff: some pools ignore mining.suggest_difficulty and keep a huge share difficulty (e.g. 8000 =
          * one share per ~2 weeks, so the counters never move). Two checks in a row (~30 s) -> exit with code 42 so the
@@ -234,17 +229,13 @@ static void *reporter(void *arg) {
             } else strikes = 0;
         }
         double secs = (double)(t - t_start) / 1000.0;
-        if (acc >= 1 && secs > 0) {
+        if (acc >= POOL_LINE_MIN_SHARES && secs > 0) {
             double credited = g_shares[0].diff_accepted_x1000 / 1000.0 * 4294967296.0 / secs;
             char eb[32]; fmt_rate(credited, eb, sizeof eb);
             if (acc >= 10)
                 LOGI("%sPOOL    %scredited ~%s%s  %s(average since start, +/-%.0f%% statistical error)%s", K, W, eb, R, D, 100.0 / sqrt((double)acc), R);
             else
-                LOGI("%sPOOL    %scredited ~%s%s  %s(only %llu share%s so far - rough, reliable after ~10)%s", K, W, eb, R, D, acc, acc == 1 ? "" : "s", R);
-        } else if (have_job && total > 0) {
-            char sb[48]; fmt_dur(nj->diff * 4294967296.0 / total, sb, sizeof sb);
-            LOGI("%sPOOL    %sno share yet%s  %s(share difficulty %.6g = about 1 share per %s at this speed; the pool may ignore the lowered-difficulty request)%s",
-                 K, W, R, D, nj->diff, sb, R);
+                LOGI("%sPOOL    %scredited ~%s%s  %s(only %llu shares so far - rough, reliable after ~10)%s", K, W, eb, R, D, acc, R);
         }
 
         if (have_job) {
@@ -376,7 +367,7 @@ static void usage(const char *p) {
 "      --gpu-batch N     GPU batch size as log2 (default 24 = 16M hashes/launch)\n"
 "      --algo NAME       CPU engine: auto|scalar|avx2|sha-ni|arm-sha2\n"
 "      --list-devices    show detected CPU engines and OpenCL GPUs\n"
-"      --suggest-diff D  ask the pool for share difficulty D (default: auto, min 0.001)\n"
+"      --suggest-diff D  ask the pool for share difficulty D (default: 1)\n"
 "      --max-pool-diff D exit with code 42 if the pool keeps the share difficulty above D (for launchers that switch pools)\n"
 "      --autotune        measure CPU / GPU / hybrid for a few seconds and pick the fastest\n"
 "      --benchmark [S]   benchmark every engine for S seconds (default 5)\n"
@@ -502,16 +493,21 @@ int main(int argc, char **argv) {
     if (!url || !user.user[0]) { usage(argv[0]); return 2; }
     if (!parse_pool_url(url, user.host, sizeof user.host, user.port, sizeof user.port)) { fprintf(stderr, "invalid pool URL '%s' (expected stratum+tcp://host:port)\n", url); return 2; }
     if (use_cpu && use_gpu) threads = threads > ngpu ? threads - ngpu : 1;
-    if (!suggest_set) {                      /* aim for roughly one share every ~20 s, never below 0.001 (the pool may clamp it higher) */
-        if (est_rate <= 0) est_rate = (use_cpu ? threads * 4e6 : 0) + (use_gpu ? ngpu * 2e7 : 0);
-        suggest = est_rate * 20.0 / 4294967296.0; if (suggest < 0.001) suggest = 0.001; if (suggest > 1e6) suggest = 1e6;
-    }
+    if (!suggest_set) { (void)est_rate; suggest = 1.0; }     /* default: ask for share difficulty 1 (the lowest solo.ckpool.org allows) */
     g_suggest_diff = suggest;
-    if (suggest > 0) LOGI("asking the pool for share difficulty %.4g (so shares show up regularly; payout for solo mining is blocks only)", suggest);
+    if (suggest > 0) LOGI("asking the pool for share difficulty %.4g (shares are statistics only on a solo pool; you are paid only if a whole block is found)", suggest);
 
     signal(SIGINT, on_signal); signal(SIGTERM, on_signal);
-    log_color(C_CYAN, "=== MinerJMC %s | SHA-256d solo miner | mode: %s%s%s ===", VERSION, use_cpu ? "CPU" : "", use_cpu && use_gpu ? " + " : "", use_gpu ? "GPU" : "");
-    LOGI("pool: %s:%s | user: %s", user.host, user.port, user.user);
+    snprintf(g_pool_label, sizeof g_pool_label, "%s:%s", user.host, user.port);
+    {
+        char mode[32]; snprintf(mode, sizeof mode, "%s%s%s", use_cpu ? "CPU" : "", use_cpu && use_gpu ? " + " : "", use_gpu ? "GPU" : "");
+        char ln[96]; snprintf(ln, sizeof ln, "MinerJMC %s  |  SHA-256d solo miner  |  mode: %s", VERSION, mode);
+        char bar[96]; size_t w = strlen(ln) + 4; if (w > sizeof bar - 1) w = sizeof bar - 1; memset(bar, '=', w); bar[w] = 0;
+        log_color(C_CYAN, "+%s+", bar);
+        log_color(C_CYAN, "|  %s  |", ln);
+        log_color(C_CYAN, "+%s+", bar);
+    }
+    LOGI("pool: %s | user: %s", g_pool_label, user.user);
     snprintf(g_wallet, sizeof g_wallet, "%s", user.user); { char *dot = strchr(g_wallet, '.'); if (dot) *dot = 0; }
     LOGI("if a block is found: loud message + beeps + BLOCK_FOUND.txt (the pool pays your address by itself)");
     LOGI("developer fee: %.2f%% (%d s every %d min, mined to %s) - disclosed in README",

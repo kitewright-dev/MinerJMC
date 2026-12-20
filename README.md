@@ -33,7 +33,7 @@ make                       # Linux / Termux;  `make windows` cross-builds minerj
 ./minerjmc ... --cpu --gpu -t 6      # hybrid with 6 CPU threads
 ./minerjmc ... --gpu-devices 0,2 --gpu-batch 24
 ./minerjmc ... --algo avx2           # force a CPU engine
-./minerjmc ... --suggest-diff 1       # ask the pool for a lower share difficulty (default: auto, min 0.001)
+./minerjmc ... --suggest-diff 1       # ask the pool for this share difficulty (default: 1)
 ./minerjmc ... --autotune            # measure CPU-only / GPU-only / hybrid for ~12 s, use the fastest
 ./minerjmc ... --no-color            # plain output (default: colours on a terminal: submit=yellow, accepted=blue, rejected=red, new block=purple, block found=green)
 ```
@@ -94,7 +94,7 @@ MIT - see [LICENSE](LICENSE).
 
 ## About shares and solo mining
 
-On solo pools such as `solo.ckpool.org` the pool starts you at a high share difficulty (10000 at the time of writing). At 27 MH/s that means one share roughly every 18 days, so the counters stay at 0. MinerJMC therefore asks the pool for a lower difficulty (`mining.suggest_difficulty`, default aims at about one share every ~20 s but never below 0.001; the pool may clamp it higher) so you can see that submission works. Shares are **statistics only** on a solo pool: you are paid only if a whole block is found. The pool may ignore or clamp the suggestion: `solo.ckpool.org` never goes below difficulty 1, which at ~27 MH/s still means about one share every 2-3 minutes (not every ~20 s).
+On solo pools such as `solo.ckpool.org` the pool starts you at a high share difficulty (10000 at the time of writing). At 27 MH/s that means one share roughly every 18 days, so the counters stay at 0. MinerJMC therefore asks the pool for share difficulty **1** (`mining.suggest_difficulty`, change it with `--suggest-diff`; the pool may clamp it higher or ignore it) so you can see that submission works. Shares are **statistics only** on a solo pool: you are paid only if a whole block is found. The pool may ignore or clamp the suggestion: `solo.ckpool.org` never goes below difficulty 1, which at ~27 MH/s still means about one share every 2-3 minutes (not every ~20 s).
 
 ## Reading the status lines
 
@@ -105,7 +105,7 @@ POOL    credited ~19.80 MH/s  (average since start, +/-6% statistical error)
 NETWORK height 980766 | difficulty 134.68 T | share diff 1 | 1 block per ~671 million years
 ```
 
-`POOL credited` is what the pool really counted (accepted shares x difficulty), averaged since start. It is the honest number: it includes every minute the miner was not hashing. If it stays far below `SPEED` for hours, the machine is losing time: Windows sleep or a power-saving plan, running on battery, thermal throttling, or pool disconnects. Use a high-performance power plan, keep the laptop plugged in, and never let it sleep.
+The `POOL` line appears after 3 accepted shares. `POOL credited` is what the pool really counted (accepted shares x difficulty), averaged since start. It is the honest number: it includes every minute the miner was not hashing. If it stays far below `SPEED` for hours, the machine is losing time: Windows sleep or a power-saving plan, running on battery, thermal throttling, or pool disconnects. Use a high-performance power plan, keep the laptop plugged in, and never let it sleep.
 
 A found share that could not be sent because the pool connection changed is now logged as a warning (a block candidate in red) instead of being dropped silently.
 
