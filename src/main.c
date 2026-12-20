@@ -10,7 +10,7 @@
 #include <windows.h>
 #endif
 
-#define VERSION "1.1.7"
+#define VERSION "1.1.8"
 
 typedef struct {
     int kind;                    /* 0 = CPU, 1 = GPU */
@@ -32,6 +32,9 @@ static char g_wallet[192];                 /* payout address (login without ".wo
 #endif
 
 static void on_signal(int s) { (void)s; atomic_store(&g_stop, true); }
+static double g_max_pool_diff = 0;      /* >0: give up (exit code 42) if the pool keeps our share difficulty above this */
+static int g_exit_code = 0;
+#define EXIT_POOL_DIFF 42
 
 /* compact "nbits" -> 256-bit LE-word target */
 static void nbits_to_target(const uint8_t nb[4], uint32_t t[8]) {
@@ -217,6 +220,19 @@ static void *reporter(void *arg) {
          * losing time (sleep, power saving, thermal throttling, pool disconnects).
          * Shown from the first accepted share (rough until ~10 shares); with 0 shares we say why. */
         bool have_job = nj && job_get(nj);
+        /* --max-pool-diff: some pools ignore mining.suggest_difficulty and keep a huge share difficulty (e.g. 8000 =
+         * one share per ~2 weeks, so the counters never move). Two checks in a row (~30 s) -> exit with code 42 so the
+         * launcher can switch to another pool. Only the user's own session counts, never the developer-fee window. */
+        if (g_max_pool_diff > 0 && have_job && !nj->is_fee) {
+            static int strikes = 0;
+            if (nj->diff > g_max_pool_diff) {
+                if (++strikes >= 2) {
+                    log_color(C_RED, "pool keeps share difficulty at %.6g (wanted <= %.6g) and ignores the lowered-difficulty request - giving up on this pool (exit code %d)",
+                              nj->diff, g_max_pool_diff, EXIT_POOL_DIFF);
+                    g_exit_code = EXIT_POOL_DIFF; atomic_store(&g_stop, true);
+                }
+            } else strikes = 0;
+        }
         double secs = (double)(t - t_start) / 1000.0;
         if (acc >= 1 && secs > 0) {
             double credited = g_shares[0].diff_accepted_x1000 / 1000.0 * 4294967296.0 / secs;
@@ -361,6 +377,7 @@ static void usage(const char *p) {
 "      --algo NAME       CPU engine: auto|scalar|avx2|sha-ni|arm-sha2\n"
 "      --list-devices    show detected CPU engines and OpenCL GPUs\n"
 "      --suggest-diff D  ask the pool for share difficulty D (default: auto, min 0.001)\n"
+"      --max-pool-diff D exit with code 42 if the pool keeps the share difficulty above D (for launchers that switch pools)\n"
 "      --autotune        measure CPU / GPU / hybrid for a few seconds and pick the fastest\n"
 "      --benchmark [S]   benchmark every engine for S seconds (default 5)\n"
 "      --selftest        run known-answer tests and exit\n"
@@ -417,6 +434,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--autotune")) autotune = true;
         else if (!strcmp(a, "--no-color")) { /* handled before parsing */ }
         else if (!strcmp(a, "--suggest-diff")) { suggest = atof(NEXT()); suggest_set = true; }
+        else if (!strcmp(a, "--max-pool-diff")) g_max_pool_diff = atof(NEXT());
         else if (!strcmp(a, "--cl-any-device")) any_cl = true;          /* testing: allow CPU OpenCL devices */
         else if (!strcmp(a, "--exit-after-accepted")) g_exit_after = strtoull(NEXT(), NULL, 10);   /* testing */
         else if (!strcmp(a, "-v") || !strcmp(a, "--verbose")) g_verbose = 1;
@@ -518,5 +536,5 @@ int main(int argc, char **argv) {
     LOGI("stopped. shares: accepted %llu, rejected %llu | fee shares: accepted %llu, rejected %llu",
          (unsigned long long)g_shares[0].accepted, (unsigned long long)g_shares[0].rejected,
          (unsigned long long)g_shares[1].accepted, (unsigned long long)g_shares[1].rejected);
-    return 0;
+    return g_exit_code;
 }

@@ -12,9 +12,9 @@ DIFF = 0.0005
 def sha256d(b): return hashlib.sha256(hashlib.sha256(b).digest()).digest()
 
 class Pool(threading.Thread):
-    def __init__(self, port, diff=DIFF):
+    def __init__(self, port, diff=DIFF, ignore_suggest=False):
         super().__init__(daemon=True)
-        self.port, self.diff = port, diff
+        self.port, self.diff, self.ignore_suggest = port, diff, ignore_suggest
         self.srv = socket.socket(); self.srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.srv.bind(("127.0.0.1", port)); self.srv.listen(5)
         self.valid = self.invalid = self.connections = 0
@@ -67,9 +67,10 @@ class Pool(threading.Thread):
                         send({"id": None, "method": "mining.set_difficulty", "params": [self.diff]})
                         n += 1; push(n, True); last_push = time.time()
                     elif m["method"] == "mining.suggest_difficulty":
-                        self.diff = min(self.diff, float(m["params"][0]))
                         self.suggested = float(m["params"][0])
-                        send({"id": None, "method": "mining.set_difficulty", "params": [self.diff]})
+                        if not self.ignore_suggest:        # some real pools keep their own (high) difficulty
+                            self.diff = min(self.diff, float(m["params"][0]))
+                            send({"id": None, "method": "mining.set_difficulty", "params": [self.diff]})
                     elif m["method"] == "mining.submit":
                         ok, why = self.check(jobs, en1, m["params"])
                         with self.lock:
@@ -182,6 +183,24 @@ def test_credited_rate():
     ok = bool(sp and cr) and 0.7 < float(cr[-1]) / float(sp[-1]) < 1.4
     check("credited rate: POOL line agrees with SPEED (within 30%)", ok, (sp[-2:], cr[-2:], out[-400:]))
 
+def test_max_pool_diff():
+    """a pool that ignores suggest_difficulty and keeps diff 8000: --max-pool-diff must exit with code 42;
+    a pool that honours it must keep the miner running"""
+    pool = Pool(13351, diff=8000, ignore_suggest=True); pool.start()
+    t0 = time.time()
+    p = subprocess.Popen([BIN, "-o", "stratum+tcp://127.0.0.1:13351", "-u", "md", "--cpu", "-t", "1", "--no-color", "--max-pool-diff", "1.5"],
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    try: rc = p.wait(timeout=60)
+    except subprocess.TimeoutExpired: p.kill(); rc = None
+    out = p.stdout.read(); pool.stop = True; time.sleep(0.3)
+    check("max-pool-diff: exits with code 42 when the pool keeps a high difficulty", rc == 42, (rc, out[-400:]))
+    check("max-pool-diff: decided within ~40 s", time.time() - t0 < 40, time.time() - t0)
+    pool2 = Pool(13352, diff=8000); pool2.start()          # honours the request -> must NOT exit
+    out2 = run([BIN, "-o", "stratum+tcp://127.0.0.1:13352", "-u", "md", "--cpu", "-t", "1", "--no-color", "--max-pool-diff", "1.5",
+                "--suggest-diff", "0.001"], 36, wait_for=lambda: False)
+    pool2.stop = True; time.sleep(0.3)
+    check("max-pool-diff: pool that honours the request keeps running", "giving up on this pool" not in out2 and "SPEED" in out2, out2[-300:])
+
 def test_reconnect():
     pool = Pool(13338); pool.start()
     p = subprocess.Popen([BIN, "-o", "stratum+tcp://127.0.0.1:13338", "-u", "r", "--cpu", "-t", "1"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -196,6 +215,6 @@ def test_reconnect():
 if __name__ == "__main__":
     for b in (BIN, BIN_TEST):
         if not os.path.exists(b): sys.exit("missing %s - run make test-bin first" % b)
-    test_cpu_shares(); test_suggest_diff(); test_algos(); test_fee(); test_gpu(); test_credited_rate(); test_reconnect()
+    test_cpu_shares(); test_suggest_diff(); test_algos(); test_fee(); test_gpu(); test_credited_rate(); test_max_pool_diff(); test_reconnect()
     print("\n%d failed" % len(fails) if fails else "\nALL E2E TESTS PASSED")
     sys.exit(1 if fails else 0)
