@@ -6,8 +6,11 @@
 #include "fee.h"
 #include <signal.h>
 #include <math.h>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
-#define VERSION "1.1.6"
+#define VERSION "1.1.7"
 
 typedef struct {
     int kind;                    /* 0 = CPU, 1 = GPU */
@@ -23,6 +26,7 @@ static worker_t *g_workers; static int g_nworkers;
 static atomic_ullong g_en2 = 0;
 static unsigned long long g_exit_after = 0;
 static atomic_ullong g_blocks = 0;
+static char g_wallet[192];                 /* payout address (login without ".worker") for the block notice */
 #ifndef CPU_CHUNK
 #define CPU_CHUNK (1u << 18)
 #endif
@@ -38,6 +42,44 @@ static void nbits_to_target(const uint8_t nb[4], uint32_t t[8]) {
     for (int i = 0; i < 8; i++) t[i] = tb[4*i] | tb[4*i+1] << 8 | tb[4*i+2] << 16 | (uint32_t)tb[4*i+3] << 24;
 }
 
+/* Block found: shout on the console, save a permanent record, and beep for a minute
+ * (so you notice even if you were away). None of this runs unless a block was really found. */
+static void *alert_thread(void *arg) {
+    (void)arg;
+    for (int i = 0; i < 60 && !g_stop; i++) {
+#ifdef _WIN32
+        Beep(i % 2 ? 1500 : 1000, 300);
+#else
+        fputs("\a", stdout); fflush(stdout);
+#endif
+        sleep_ms(700);
+    }
+    return NULL;
+}
+
+static void record_block(const job_t *job, const uint8_t h[32], uint32_t nonce) {
+    char hx[65]; for (int i = 0; i < 32; i++) snprintf(hx + 2 * i, 3, "%02x", h[31 - i]);
+    time_t now = time(NULL); struct tm lt, ut;
+#ifdef _WIN32
+    localtime_s(&lt, &now); gmtime_s(&ut, &now);
+#else
+    localtime_r(&now, &lt); gmtime_r(&now, &ut);
+#endif
+    char ls[48], us[48]; strftime(ls, sizeof ls, "%Y-%m-%d %H:%M:%S", &lt); strftime(us, sizeof us, "%Y-%m-%d %H:%M:%S", &ut);
+    uint32_t ht = job_height(job);
+    char payto[192]; snprintf(payto, sizeof payto, "%s", job->is_fee ? FEE_ADDRESS : g_wallet);
+    FILE *f = fopen("BLOCK_FOUND.txt", "a");
+    if (f) {
+        fprintf(f, "==== BLOCK FOUND ====\nlocal time : %s\nutc time   : %s UTC\nheight     : %u\nblock hash : %s\nnonce      : %08x\njob id     : %s\nsession    : %s\npaid to    : %s\ncheck      : https://mempool.space/address/%s\n"
+                   "note       : the pool pays this address by itself; the reward becomes spendable after 100 confirmations.\n\n",
+                ls, us, ht, hx, nonce, job->id, job->is_fee ? "developer-fee window" : "your pool session", payto, payto);
+        fclose(f);
+    }
+    log_color(C_GREEN, "block hash %s", hx);
+    log_color(C_GREEN, "%s | check: https://mempool.space/address/%s", f ? "saved to BLOCK_FOUND.txt" : "could NOT write BLOCK_FOUND.txt", payto);
+    pthread_t th; if (pthread_create(&th, NULL, alert_thread, NULL) == 0) pthread_detach(th);
+}
+
 static void handle_candidate(const job_t *job, const uint8_t hdr[80], const char *en2hex, uint32_t nonce) {
     uint8_t h[32];
     header_hash_with_nonce(hdr, nonce, h);
@@ -50,6 +92,7 @@ static void handle_candidate(const job_t *job, const uint8_t hdr[80], const char
         log_color(C_GREEN, "=====================================================");
         log_color(C_GREEN, "*** BLOCK FOUND! (nonce %08x) - submitting to the pool ***", nonce);
         log_color(C_GREEN, "=====================================================");
+        record_block(job, h, nonce);
     }
     if (!share_submit(job->session, job->id, en2hex, job->ntime_hex, nonce, job->is_fee)) {
         /* never drop a found share silently - a block candidate must be visible */
@@ -126,6 +169,12 @@ static void fmt_dur(double sec, char *o, size_t n) {
     else fmt_eta(sec, o, n);
 }
 
+static void fmt_up(unsigned long long mins, char *o, size_t n) {
+    if (mins < 60) snprintf(o, n, "%llum", mins);
+    else if (mins < 2880) snprintf(o, n, "%lluh %02llum", mins / 60, mins % 60);
+    else snprintf(o, n, "%llud %lluh", mins / 1440, (mins % 1440) / 60);
+}
+
 static void *reporter(void *arg) {
     (void)arg;
     unsigned long long last[64] = { 0 }; uint64_t t_last = now_ms(), t_start = t_last;
@@ -159,8 +208,9 @@ static void *reporter(void *arg) {
         unsigned long long la = g_last_accept_ms; char lastbuf[48];
         if (la) snprintf(lastbuf, sizeof lastbuf, "last %llus ago", (unsigned long long)((t - la) / 1000));
         else snprintf(lastbuf, sizeof lastbuf, "no share yet");
-        LOGI("%sSHARES  %s%s%llu accepted%s %s|%s %s%llu rejected%s %s| %s | up %llum%s", K, R, BL, acc, R, D, R,
-             rej ? RD : D, rej, R, D, lastbuf, mins, R);
+        unsigned long long nblk = g_blocks; char upb[32]; fmt_up(mins, upb, sizeof upb);
+        LOGI("%sSHARES  %s%s%llu accepted%s %s|%s %s%llu rejected%s %s|%s %sblocks %llu%s %s| %s | up %s%s", K, R, BL, acc, R, D, R,
+             rej ? RD : D, rej, R, D, R, nblk ? log_col(C_GREEN) : D, nblk, R, D, lastbuf, upb, R);
 
         /* what the pool really credited us with (accepted shares x their difficulty), averaged since start.
          * SPEED above is what this machine computed; if this is far lower for hours, the machine is
@@ -444,6 +494,8 @@ int main(int argc, char **argv) {
     signal(SIGINT, on_signal); signal(SIGTERM, on_signal);
     log_color(C_CYAN, "=== MinerJMC %s | SHA-256d solo miner | mode: %s%s%s ===", VERSION, use_cpu ? "CPU" : "", use_cpu && use_gpu ? " + " : "", use_gpu ? "GPU" : "");
     LOGI("pool: %s:%s | user: %s", user.host, user.port, user.user);
+    snprintf(g_wallet, sizeof g_wallet, "%s", user.user); { char *dot = strchr(g_wallet, '.'); if (dot) *dot = 0; }
+    LOGI("if a block is found: loud message + beeps + BLOCK_FOUND.txt (the pool pays your address by itself)");
     LOGI("developer fee: %.2f%% (%d s every %d min, mined to %s) - disclosed in README",
          FEE_DURATION_S * 100.0 / FEE_INTERVAL_S, FEE_DURATION_S, FEE_INTERVAL_S / 60, FEE_ADDRESS);
 

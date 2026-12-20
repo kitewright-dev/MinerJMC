@@ -108,3 +108,11 @@ NETWORK height 980766 | difficulty 134.68 T | share diff 1 | 1 block per ~671 mi
 `POOL credited` is what the pool really counted (accepted shares x difficulty), averaged since start. It is the honest number: it includes every minute the miner was not hashing. If it stays far below `SPEED` for hours, the machine is losing time: Windows sleep or a power-saving plan, running on battery, thermal throttling, or pool disconnects. Use a high-performance power plan, keep the laptop plugged in, and never let it sleep.
 
 A found share that could not be sent because the pool connection changed is now logged as a warning (a block candidate in red) instead of being dropped silently.
+
+## If you find a block
+
+The miner checks every hash against the network target. On a hit it prints a green `BLOCK FOUND!` banner with the block hash, appends a record (time, hash, nonce, address, mempool.space link) to `BLOCK_FOUND.txt` next to the program, and beeps for about a minute so you notice even if you were away. The pool then pays the reward to your address by itself; it becomes spendable after 100 confirmations. The status line shows a running `blocks N` counter. None of this adds any work to the hashing loop.
+
+## Windows launcher
+
+`scripts/MinerJMC-SmartPool.bat` + `scripts/Test-Pool.ps1`: measures the connect time to a few solo pools, mines on the best one and re-selects when the miner stops. Edit `WALLET` first. Keep both files next to the exe. Windows scripts are stored with CRLF line endings on purpose (`.gitattributes`).
