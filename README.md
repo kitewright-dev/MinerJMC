@@ -116,3 +116,7 @@ The miner checks every hash against the network target. On a hit it prints a gre
 ## Windows launcher
 
 `scripts/MinerJMC-SmartPool.bat` + `scripts/Test-Pool.ps1`: measures the connect time to a few solo pools, mines on the best one and re-selects when the miner stops. Edit `WALLET` first. Keep both files next to the exe. Windows scripts are stored with CRLF line endings on purpose (`.gitattributes`).
+
+### Pools that ignore the lowered difficulty
+
+Some pools (it depends on the pool) answer `mining.suggest_difficulty` by keeping their own high share difficulty, for example 8000 - at ~29 MH/s that is one share per ~2 weeks, so the share counters never move. `solo.ckpool.org` is known to go down to 1. Use `--max-pool-diff 1.5` to make the miner quit with **exit code 42** if the pool still shows a higher difficulty after ~30 s (fee windows are ignored). `scripts/MinerJMC-SmartPool.bat` uses this: it marks that pool as bad, switches to the next one, and only if every reachable pool is too high does it mine anyway without the limit. Tune the limit with `MAXDIFF` at the top of the script.
