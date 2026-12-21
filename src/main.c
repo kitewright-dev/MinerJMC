@@ -10,7 +10,7 @@
 #include <windows.h>
 #endif
 
-#define VERSION "1.1.9"
+#define VERSION "1.1.10"
 
 typedef struct {
     int kind;                    /* 0 = CPU, 1 = GPU */

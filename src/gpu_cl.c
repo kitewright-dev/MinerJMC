@@ -78,46 +78,163 @@ static bool cl_load(void) {
     g_cl_loaded = true; return true;
 }
 
-/* in[0..7]=midstate, in[8..10]=tail words, in[11]=target top word, in[12]=base nonce
- * out[0]=candidate count, out[1..15]=nonces */
+/* in[0..7]=midstate, in[8..10]=tail words, in[11]=target top word, in[12]=base nonce,
+ * in[16..23]=state after rounds 0..2 of the first hash (they do not depend on the nonce).
+ * out[0]=candidate count, out[1..15]=nonces
+ * The second hash stops after round 60: the only word tested (digest word 7) is final by then. */
 static const char KERNEL_SRC[] =
-"__constant uint K[64]={\n"
-"0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,\n"
-"0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,\n"
-"0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,\n"
-"0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,\n"
-"0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,\n"
-"0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,\n"
-"0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,\n"
-"0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2};\n"
 "#define RR(x,n) rotate((uint)(x),(uint)(32-(n)))\n"
 "#define BS(x) (as_uint(as_uchar4(x).wzyx))\n"
-"void tf(uint *s, uint *w){\n"
-" uint a=s[0],b=s[1],c=s[2],d=s[3],e=s[4],f=s[5],g=s[6],h=s[7];\n"
-" #pragma unroll\n"
-" for(int i=0;i<64;i++){\n"
-"  uint wi;\n"
-"  if(i<16) wi=w[i];\n"
-"  else{ uint x=w[(i+1)&15],y=w[(i+14)&15];\n"
-"   uint s0=RR(x,7)^RR(x,18)^(x>>3), s1=RR(y,17)^RR(y,19)^(y>>10);\n"
-"   wi=w[i&15]=w[i&15]+s0+w[(i+9)&15]+s1; }\n"
-"  uint t1=h+(RR(e,6)^RR(e,11)^RR(e,25))+bitselect(g,f,e)+K[i]+wi;\n"
-"  uint t2=(RR(a,2)^RR(a,13)^RR(a,22))+bitselect(a,b,a^c);\n"
-"  h=g;g=f;f=e;e=d+t1;d=c;c=b;b=a;a=t1+t2; }\n"
-" s[0]+=a;s[1]+=b;s[2]+=c;s[3]+=d;s[4]+=e;s[5]+=f;s[6]+=g;s[7]+=h; }\n"
+"#define R(a,b,c,d,e,f,g,h,k,w) { uint t=h+(RR(e,6)^RR(e,11)^RR(e,25))+bitselect(g,f,e)+k+(w); \\\n"
+"  d+=t; h=t+(RR(a,2)^RR(a,13)^RR(a,22))+bitselect(a,b,a^c); }\n"
+"#define X(x,y,z,u) (x+=(RR(y,7)^RR(y,18)^((y)>>3))+z+(RR(u,17)^RR(u,19)^((u)>>10)))\n"
 "__kernel void sha256d_scan(__global const uint *in, __global uint *out){\n"
 " uint nonce=in[12]+(uint)get_global_id(0);\n"
-" uint s[8],w[16];\n"
-" for(int i=0;i<8;i++) s[i]=in[i];\n"
-" w[0]=in[8];w[1]=in[9];w[2]=in[10];w[3]=BS(nonce);w[4]=0x80000000u;\n"
-" for(int i=5;i<15;i++) w[i]=0; w[15]=640;\n"
-" tf(s,w);\n"
-" uint w2[16]; for(int i=0;i<8;i++) w2[i]=s[i]; w2[8]=0x80000000u;\n"
-" for(int i=9;i<15;i++) w2[i]=0; w2[15]=256;\n"
-" uint s2[8]={0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19};\n"
-" tf(s2,w2);\n"
-" if(BS(s2[7])<=in[11]){ uint idx=atomic_inc(&out[0]); if(idx<15) out[idx+1]=nonce; }\n"
+" uint w0=in[8],w1=in[9],w2=in[10],w3=BS(nonce),w4=0x80000000u,w5=0,w6=0,w7=0;\n"
+" uint w8=0,w9=0,w10=0,w11=0,w12=0,w13=0,w14=0,w15=640;\n"
+" uint v5=in[16],v6=in[17],v7=in[18],v0=in[19],v1=in[20],v2=in[21],v3=in[22],v4=in[23];\n"
+" R(v5,v6,v7,v0,v1,v2,v3,v4,0xe9b5dba5u,w3);\n"
+" R(v4,v5,v6,v7,v0,v1,v2,v3,0x3956c25bu,w4);\n"
+" R(v3,v4,v5,v6,v7,v0,v1,v2,0x59f111f1u,w5);\n"
+" R(v2,v3,v4,v5,v6,v7,v0,v1,0x923f82a4u,w6);\n"
+" R(v1,v2,v3,v4,v5,v6,v7,v0,0xab1c5ed5u,w7);\n"
+" R(v0,v1,v2,v3,v4,v5,v6,v7,0xd807aa98u,w8);\n"
+" R(v7,v0,v1,v2,v3,v4,v5,v6,0x12835b01u,w9);\n"
+" R(v6,v7,v0,v1,v2,v3,v4,v5,0x243185beu,w10);\n"
+" R(v5,v6,v7,v0,v1,v2,v3,v4,0x550c7dc3u,w11);\n"
+" R(v4,v5,v6,v7,v0,v1,v2,v3,0x72be5d74u,w12);\n"
+" R(v3,v4,v5,v6,v7,v0,v1,v2,0x80deb1feu,w13);\n"
+" R(v2,v3,v4,v5,v6,v7,v0,v1,0x9bdc06a7u,w14);\n"
+" R(v1,v2,v3,v4,v5,v6,v7,v0,0xc19bf174u,w15);\n"
+" R(v0,v1,v2,v3,v4,v5,v6,v7,0xe49b69c1u,X(w0,w1,w9,w14));\n"
+" R(v7,v0,v1,v2,v3,v4,v5,v6,0xefbe4786u,X(w1,w2,w10,w15));\n"
+" R(v6,v7,v0,v1,v2,v3,v4,v5,0x0fc19dc6u,X(w2,w3,w11,w0));\n"
+" R(v5,v6,v7,v0,v1,v2,v3,v4,0x240ca1ccu,X(w3,w4,w12,w1));\n"
+" R(v4,v5,v6,v7,v0,v1,v2,v3,0x2de92c6fu,X(w4,w5,w13,w2));\n"
+" R(v3,v4,v5,v6,v7,v0,v1,v2,0x4a7484aau,X(w5,w6,w14,w3));\n"
+" R(v2,v3,v4,v5,v6,v7,v0,v1,0x5cb0a9dcu,X(w6,w7,w15,w4));\n"
+" R(v1,v2,v3,v4,v5,v6,v7,v0,0x76f988dau,X(w7,w8,w0,w5));\n"
+" R(v0,v1,v2,v3,v4,v5,v6,v7,0x983e5152u,X(w8,w9,w1,w6));\n"
+" R(v7,v0,v1,v2,v3,v4,v5,v6,0xa831c66du,X(w9,w10,w2,w7));\n"
+" R(v6,v7,v0,v1,v2,v3,v4,v5,0xb00327c8u,X(w10,w11,w3,w8));\n"
+" R(v5,v6,v7,v0,v1,v2,v3,v4,0xbf597fc7u,X(w11,w12,w4,w9));\n"
+" R(v4,v5,v6,v7,v0,v1,v2,v3,0xc6e00bf3u,X(w12,w13,w5,w10));\n"
+" R(v3,v4,v5,v6,v7,v0,v1,v2,0xd5a79147u,X(w13,w14,w6,w11));\n"
+" R(v2,v3,v4,v5,v6,v7,v0,v1,0x06ca6351u,X(w14,w15,w7,w12));\n"
+" R(v1,v2,v3,v4,v5,v6,v7,v0,0x14292967u,X(w15,w0,w8,w13));\n"
+" R(v0,v1,v2,v3,v4,v5,v6,v7,0x27b70a85u,X(w0,w1,w9,w14));\n"
+" R(v7,v0,v1,v2,v3,v4,v5,v6,0x2e1b2138u,X(w1,w2,w10,w15));\n"
+" R(v6,v7,v0,v1,v2,v3,v4,v5,0x4d2c6dfcu,X(w2,w3,w11,w0));\n"
+" R(v5,v6,v7,v0,v1,v2,v3,v4,0x53380d13u,X(w3,w4,w12,w1));\n"
+" R(v4,v5,v6,v7,v0,v1,v2,v3,0x650a7354u,X(w4,w5,w13,w2));\n"
+" R(v3,v4,v5,v6,v7,v0,v1,v2,0x766a0abbu,X(w5,w6,w14,w3));\n"
+" R(v2,v3,v4,v5,v6,v7,v0,v1,0x81c2c92eu,X(w6,w7,w15,w4));\n"
+" R(v1,v2,v3,v4,v5,v6,v7,v0,0x92722c85u,X(w7,w8,w0,w5));\n"
+" R(v0,v1,v2,v3,v4,v5,v6,v7,0xa2bfe8a1u,X(w8,w9,w1,w6));\n"
+" R(v7,v0,v1,v2,v3,v4,v5,v6,0xa81a664bu,X(w9,w10,w2,w7));\n"
+" R(v6,v7,v0,v1,v2,v3,v4,v5,0xc24b8b70u,X(w10,w11,w3,w8));\n"
+" R(v5,v6,v7,v0,v1,v2,v3,v4,0xc76c51a3u,X(w11,w12,w4,w9));\n"
+" R(v4,v5,v6,v7,v0,v1,v2,v3,0xd192e819u,X(w12,w13,w5,w10));\n"
+" R(v3,v4,v5,v6,v7,v0,v1,v2,0xd6990624u,X(w13,w14,w6,w11));\n"
+" R(v2,v3,v4,v5,v6,v7,v0,v1,0xf40e3585u,X(w14,w15,w7,w12));\n"
+" R(v1,v2,v3,v4,v5,v6,v7,v0,0x106aa070u,X(w15,w0,w8,w13));\n"
+" R(v0,v1,v2,v3,v4,v5,v6,v7,0x19a4c116u,X(w0,w1,w9,w14));\n"
+" R(v7,v0,v1,v2,v3,v4,v5,v6,0x1e376c08u,X(w1,w2,w10,w15));\n"
+" R(v6,v7,v0,v1,v2,v3,v4,v5,0x2748774cu,X(w2,w3,w11,w0));\n"
+" R(v5,v6,v7,v0,v1,v2,v3,v4,0x34b0bcb5u,X(w3,w4,w12,w1));\n"
+" R(v4,v5,v6,v7,v0,v1,v2,v3,0x391c0cb3u,X(w4,w5,w13,w2));\n"
+" R(v3,v4,v5,v6,v7,v0,v1,v2,0x4ed8aa4au,X(w5,w6,w14,w3));\n"
+" R(v2,v3,v4,v5,v6,v7,v0,v1,0x5b9cca4fu,X(w6,w7,w15,w4));\n"
+" R(v1,v2,v3,v4,v5,v6,v7,v0,0x682e6ff3u,X(w7,w8,w0,w5));\n"
+" R(v0,v1,v2,v3,v4,v5,v6,v7,0x748f82eeu,X(w8,w9,w1,w6));\n"
+" R(v7,v0,v1,v2,v3,v4,v5,v6,0x78a5636fu,X(w9,w10,w2,w7));\n"
+" R(v6,v7,v0,v1,v2,v3,v4,v5,0x84c87814u,X(w10,w11,w3,w8));\n"
+" R(v5,v6,v7,v0,v1,v2,v3,v4,0x8cc70208u,X(w11,w12,w4,w9));\n"
+" R(v4,v5,v6,v7,v0,v1,v2,v3,0x90befffau,X(w12,w13,w5,w10));\n"
+" R(v3,v4,v5,v6,v7,v0,v1,v2,0xa4506cebu,X(w13,w14,w6,w11));\n"
+" R(v2,v3,v4,v5,v6,v7,v0,v1,0xbef9a3f7u,X(w14,w15,w7,w12));\n"
+" R(v1,v2,v3,v4,v5,v6,v7,v0,0xc67178f2u,X(w15,w0,w8,w13));\n"
+" w0=v0+in[0];w1=v1+in[1];w2=v2+in[2];w3=v3+in[3];w4=v4+in[4];w5=v5+in[5];w6=v6+in[6];w7=v7+in[7];\n"
+" w8=0x80000000u;w9=0;w10=0;w11=0;w12=0;w13=0;w14=0;w15=256;\n"
+" v0=0x6a09e667u;v1=0xbb67ae85u;v2=0x3c6ef372u;v3=0xa54ff53au;\n"
+" v4=0x510e527fu;v5=0x9b05688cu;v6=0x1f83d9abu;v7=0x5be0cd19u;\n"
+" R(v0,v1,v2,v3,v4,v5,v6,v7,0x428a2f98u,w0);\n"
+" R(v7,v0,v1,v2,v3,v4,v5,v6,0x71374491u,w1);\n"
+" R(v6,v7,v0,v1,v2,v3,v4,v5,0xb5c0fbcfu,w2);\n"
+" R(v5,v6,v7,v0,v1,v2,v3,v4,0xe9b5dba5u,w3);\n"
+" R(v4,v5,v6,v7,v0,v1,v2,v3,0x3956c25bu,w4);\n"
+" R(v3,v4,v5,v6,v7,v0,v1,v2,0x59f111f1u,w5);\n"
+" R(v2,v3,v4,v5,v6,v7,v0,v1,0x923f82a4u,w6);\n"
+" R(v1,v2,v3,v4,v5,v6,v7,v0,0xab1c5ed5u,w7);\n"
+" R(v0,v1,v2,v3,v4,v5,v6,v7,0xd807aa98u,w8);\n"
+" R(v7,v0,v1,v2,v3,v4,v5,v6,0x12835b01u,w9);\n"
+" R(v6,v7,v0,v1,v2,v3,v4,v5,0x243185beu,w10);\n"
+" R(v5,v6,v7,v0,v1,v2,v3,v4,0x550c7dc3u,w11);\n"
+" R(v4,v5,v6,v7,v0,v1,v2,v3,0x72be5d74u,w12);\n"
+" R(v3,v4,v5,v6,v7,v0,v1,v2,0x80deb1feu,w13);\n"
+" R(v2,v3,v4,v5,v6,v7,v0,v1,0x9bdc06a7u,w14);\n"
+" R(v1,v2,v3,v4,v5,v6,v7,v0,0xc19bf174u,w15);\n"
+" R(v0,v1,v2,v3,v4,v5,v6,v7,0xe49b69c1u,X(w0,w1,w9,w14));\n"
+" R(v7,v0,v1,v2,v3,v4,v5,v6,0xefbe4786u,X(w1,w2,w10,w15));\n"
+" R(v6,v7,v0,v1,v2,v3,v4,v5,0x0fc19dc6u,X(w2,w3,w11,w0));\n"
+" R(v5,v6,v7,v0,v1,v2,v3,v4,0x240ca1ccu,X(w3,w4,w12,w1));\n"
+" R(v4,v5,v6,v7,v0,v1,v2,v3,0x2de92c6fu,X(w4,w5,w13,w2));\n"
+" R(v3,v4,v5,v6,v7,v0,v1,v2,0x4a7484aau,X(w5,w6,w14,w3));\n"
+" R(v2,v3,v4,v5,v6,v7,v0,v1,0x5cb0a9dcu,X(w6,w7,w15,w4));\n"
+" R(v1,v2,v3,v4,v5,v6,v7,v0,0x76f988dau,X(w7,w8,w0,w5));\n"
+" R(v0,v1,v2,v3,v4,v5,v6,v7,0x983e5152u,X(w8,w9,w1,w6));\n"
+" R(v7,v0,v1,v2,v3,v4,v5,v6,0xa831c66du,X(w9,w10,w2,w7));\n"
+" R(v6,v7,v0,v1,v2,v3,v4,v5,0xb00327c8u,X(w10,w11,w3,w8));\n"
+" R(v5,v6,v7,v0,v1,v2,v3,v4,0xbf597fc7u,X(w11,w12,w4,w9));\n"
+" R(v4,v5,v6,v7,v0,v1,v2,v3,0xc6e00bf3u,X(w12,w13,w5,w10));\n"
+" R(v3,v4,v5,v6,v7,v0,v1,v2,0xd5a79147u,X(w13,w14,w6,w11));\n"
+" R(v2,v3,v4,v5,v6,v7,v0,v1,0x06ca6351u,X(w14,w15,w7,w12));\n"
+" R(v1,v2,v3,v4,v5,v6,v7,v0,0x14292967u,X(w15,w0,w8,w13));\n"
+" R(v0,v1,v2,v3,v4,v5,v6,v7,0x27b70a85u,X(w0,w1,w9,w14));\n"
+" R(v7,v0,v1,v2,v3,v4,v5,v6,0x2e1b2138u,X(w1,w2,w10,w15));\n"
+" R(v6,v7,v0,v1,v2,v3,v4,v5,0x4d2c6dfcu,X(w2,w3,w11,w0));\n"
+" R(v5,v6,v7,v0,v1,v2,v3,v4,0x53380d13u,X(w3,w4,w12,w1));\n"
+" R(v4,v5,v6,v7,v0,v1,v2,v3,0x650a7354u,X(w4,w5,w13,w2));\n"
+" R(v3,v4,v5,v6,v7,v0,v1,v2,0x766a0abbu,X(w5,w6,w14,w3));\n"
+" R(v2,v3,v4,v5,v6,v7,v0,v1,0x81c2c92eu,X(w6,w7,w15,w4));\n"
+" R(v1,v2,v3,v4,v5,v6,v7,v0,0x92722c85u,X(w7,w8,w0,w5));\n"
+" R(v0,v1,v2,v3,v4,v5,v6,v7,0xa2bfe8a1u,X(w8,w9,w1,w6));\n"
+" R(v7,v0,v1,v2,v3,v4,v5,v6,0xa81a664bu,X(w9,w10,w2,w7));\n"
+" R(v6,v7,v0,v1,v2,v3,v4,v5,0xc24b8b70u,X(w10,w11,w3,w8));\n"
+" R(v5,v6,v7,v0,v1,v2,v3,v4,0xc76c51a3u,X(w11,w12,w4,w9));\n"
+" R(v4,v5,v6,v7,v0,v1,v2,v3,0xd192e819u,X(w12,w13,w5,w10));\n"
+" R(v3,v4,v5,v6,v7,v0,v1,v2,0xd6990624u,X(w13,w14,w6,w11));\n"
+" R(v2,v3,v4,v5,v6,v7,v0,v1,0xf40e3585u,X(w14,w15,w7,w12));\n"
+" R(v1,v2,v3,v4,v5,v6,v7,v0,0x106aa070u,X(w15,w0,w8,w13));\n"
+" R(v0,v1,v2,v3,v4,v5,v6,v7,0x19a4c116u,X(w0,w1,w9,w14));\n"
+" R(v7,v0,v1,v2,v3,v4,v5,v6,0x1e376c08u,X(w1,w2,w10,w15));\n"
+" R(v6,v7,v0,v1,v2,v3,v4,v5,0x2748774cu,X(w2,w3,w11,w0));\n"
+" R(v5,v6,v7,v0,v1,v2,v3,v4,0x34b0bcb5u,X(w3,w4,w12,w1));\n"
+" R(v4,v5,v6,v7,v0,v1,v2,v3,0x391c0cb3u,X(w4,w5,w13,w2));\n"
+" R(v3,v4,v5,v6,v7,v0,v1,v2,0x4ed8aa4au,X(w5,w6,w14,w3));\n"
+" R(v2,v3,v4,v5,v6,v7,v0,v1,0x5b9cca4fu,X(w6,w7,w15,w4));\n"
+" R(v1,v2,v3,v4,v5,v6,v7,v0,0x682e6ff3u,X(w7,w8,w0,w5));\n"
+" R(v0,v1,v2,v3,v4,v5,v6,v7,0x748f82eeu,X(w8,w9,w1,w6));\n"
+" R(v7,v0,v1,v2,v3,v4,v5,v6,0x78a5636fu,X(w9,w10,w2,w7));\n"
+" R(v6,v7,v0,v1,v2,v3,v4,v5,0x84c87814u,X(w10,w11,w3,w8));\n"
+" R(v5,v6,v7,v0,v1,v2,v3,v4,0x8cc70208u,X(w11,w12,w4,w9));\n"
+" R(v4,v5,v6,v7,v0,v1,v2,v3,0x90befffau,X(w12,w13,w5,w10));\n"
+" if(BS(v7+0x5be0cd19u)<=in[11]){ uint idx=atomic_inc(&out[0]); if(idx<15) out[idx+1]=nonce; }\n"
 "}\n";
+
+/* rounds 0..2 of the first compression, done once per batch on the host */
+static void pre_rounds(uint32_t s[8], const uint32_t w[3]) {
+    static const uint32_t k[3] = { 0x428a2f98u, 0x71374491u, 0xb5c0fbcfu };
+#define ROR(x, n) (((x) >> (n)) | ((x) << (32 - (n))))
+    for (int i = 0; i < 3; i++) {
+        uint32_t a = s[0], e = s[4];
+        uint32_t t1 = s[7] + (ROR(e, 6) ^ ROR(e, 11) ^ ROR(e, 25)) + ((e & s[5]) ^ (~e & s[6])) + k[i] + w[i];
+        uint32_t t2 = (ROR(a, 2) ^ ROR(a, 13) ^ ROR(a, 22)) + ((a & s[1]) ^ (a & s[2]) ^ (s[1] & s[2]));
+        memmove(s + 1, s, 7 * sizeof *s);
+        s[4] += t1; s[0] = t1 + t2;
+    }
+#undef ROR
+}
 
 struct gpu_dev {
     cl_device_id dev; cl_context ctx; cl_command_queue q; cl_program prog; cl_kernel k;
@@ -181,7 +298,7 @@ gpu_dev *gpu_open(int index, bool any_type, unsigned batch_log2, char *err, size
     }
     g->k = cl.CreateKernel(g->prog, "sha256d_scan", &e);
     if (e != CL_SUCCESS) { snprintf(err, errlen, "clCreateKernel failed (%d)", e); goto fail; }
-    g->in = cl.CreateBuffer(g->ctx, CL_MEM_READ_WRITE, 16 * sizeof(uint32_t), NULL, &e);
+    g->in = cl.CreateBuffer(g->ctx, CL_MEM_READ_WRITE, 24 * sizeof(uint32_t), NULL, &e);
     if (e != CL_SUCCESS) goto bufail;
     g->out = cl.CreateBuffer(g->ctx, CL_MEM_READ_WRITE, 16 * sizeof(uint32_t), NULL, &e);
     if (e != CL_SUCCESS) goto bufail;
@@ -198,9 +315,10 @@ uint32_t gpu_batch(const gpu_dev *g) { return g->batch; }
 const char *gpu_name(const gpu_dev *g) { return g->name; }
 
 int gpu_scan(gpu_dev *g, const work_t *w, uint32_t start, uint32_t count, uint32_t *cands, int maxc) {
-    uint32_t in[16] = { 0 }, out[16] = { 0 };
+    uint32_t in[24] = { 0 }, out[16] = { 0 };
     memcpy(in, w->mid, 32); memcpy(in + 8, w->tail, 12);
     in[11] = w->target[7]; in[12] = start;
+    memcpy(in + 16, w->mid, 32); pre_rounds(in + 16, w->tail);
     size_t gsz = count;
     if (cl.EnqueueWriteBuffer(g->q, g->in, CL_TRUE, 0, sizeof in, in, 0, NULL, NULL) != CL_SUCCESS) return -1;
     if (cl.EnqueueWriteBuffer(g->q, g->out, CL_TRUE, 0, sizeof out, out, 0, NULL, NULL) != CL_SUCCESS) return -1;
